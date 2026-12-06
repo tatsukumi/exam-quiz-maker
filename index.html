@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>試験対策テストメーカー（ローカル版）</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <main class="container">
+    <h1>試験対策テストメーカー</h1>
+    <p class="subtitle">講義資料・過去問をもとに、1問ずつ小テスト＆解説を行います</p>
+
+    <!-- 初期設定画面 -->
+    <section id="setup-section" class="card">
+      <div class="field">
+        <label for="api-key">Gemini APIキー</label>
+        <input id="api-key" type="password" placeholder="AIza..." autocomplete="off" />
+      </div>
+
+      <div class="row">
+        <div class="field">
+          <label for="format-select">出題形式</label>
+          <select id="format-select">
+            <option value="記述式・短答中心（計算・論述含む）">記述式・短答中心</option>
+            <option value="選択式（4択）中心">選択式（4択）中心</option>
+            <option value="記述式と選択式のミックス">記述式と選択式のミックス</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="question-count">問題数</label>
+          <select id="question-count">
+            <option value="3">3問</option>
+            <option value="5" selected>5問</option>
+            <option value="8">8問</option>
+            <option value="10">10問</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="difficulty-select">難易度</label>
+          <select id="difficulty-select">
+            <option value="基礎確認レベル">基礎確認レベル</option>
+            <option value="試験本番レベル" selected>試験本番レベル</option>
+            <option value="応用・ひっかけ重視レベル">応用・ひっかけ重視レベル</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="file-input">資料ファイル（.pdf / .txt / .md / .csv）の読み込み</label>
+        <div class="file-row">
+          <input id="file-input" type="file" accept=".pdf,.txt,.md,.csv,application/pdf,text/plain,text/markdown,text/csv" />
+          <button id="clear-file-btn" type="button" class="btn secondary small">選択を解除</button>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="materials-text">講義スライドの要点・過去問テキスト</label>
+        <textarea
+          id="materials-text"
+          rows="7"
+          placeholder="ここに講義スライドのテキストや過去問の出題内容・メモを貼り付けてください..."
+        ></textarea>
+      </div>
+
+      <button id="start-btn" type="button" class="btn primary">小テストを開始</button>
+      <p id="setup-status" class="status-text"></p>
+    </section>
+
+    <!-- クイズ画面（回答フェーズ / 採点・解説フェーズ） -->
+    <section id="quiz-section" class="card hidden">
+      <div class="quiz-header">
+        <span id="progress-label">第1問 / 全5問</span>
+        <button id="reset-btn" type="button" class="btn secondary small">最初からやり直す</button>
+      </div>
+
+      <!-- 回答フェーズ -->
+      <div id="question-phase">
+        <div class="question-box">
+          <h3>現在の問題</h3>
+          <div id="question-content" class="pre-text"></div>
+        </div>
+
+        <div id="mcq-choices" class="mcq-choices hidden"></div>
+
+        <div id="text-answer-field" class="field">
+          <label for="answer-input">あなたの回答</label>
+          <textarea
+            id="answer-input"
+            rows="4"
+            placeholder="ここに回答を入力してください..."
+          ></textarea>
+        </div>
+
+        <div class="btn-row">
+          <button id="submit-answer-btn" type="button" class="btn primary">回答を送信</button>
+          <button id="pass-btn" type="button" class="btn secondary">パス</button>
+        </div>
+        <p id="quiz-status" class="status-text"></p>
+      </div>
+
+      <!-- 採点・解説フェーズ -->
+      <div id="feedback-phase" class="hidden">
+        <div id="feedback-box" class="feedback-box">
+          <h3>採点・解説</h3>
+          <div id="feedback-content" class="pre-text"></div>
+        </div>
+
+        <details id="question-review-box" class="review-box">
+          <summary>問題と選択肢を見直す</summary>
+          <div class="review-inner">
+            <p class="review-label">あなたの回答</p>
+            <div id="review-user-answer" class="review-answer"></div>
+            <p class="review-label">問題文・選択肢</p>
+            <div id="review-question-content" class="pre-text"></div>
+          </div>
+        </details>
+
+        <button id="next-question-btn" type="button" class="btn primary">次の問題へ進む</button>
+      </div>
+    </section>
+
+    <!-- 総括画面 -->
+    <section id="summary-section" class="card hidden">
+      <h2>セッション総括</h2>
+      <div id="summary-content" class="pre-text"></div>
+
+      <div class="btn-row">
+        <button id="weakness-review-btn" type="button" class="btn primary">苦手単元を復習する</button>
+        <button id="restart-same-btn" type="button" class="btn secondary">同じ条件でもう1セット</button>
+        <button id="back-to-setup-btn" type="button" class="btn secondary">条件を変えてやり直す</button>
+      </div>
+      <p id="summary-status" class="status-text"></p>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>
