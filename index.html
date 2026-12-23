@@ -443,7 +443,7 @@ button:disabled {
 <body>
   <main class="container">
     <h1>🏆 試験対策テストメーカー</h1>
-    <p class="subtitle">講義資料から1問ずつ小テスト＆解説（ダーク版 v2026-12-24）</p>
+    <p class="subtitle">講義資料から1問ずつ小テスト＆解説（ダーク版 v2026-12-24b）</p>
 
     <!-- 初期設定画面 -->
     <section id="setup-section" class="card">
@@ -593,6 +593,9 @@ button:disabled {
 
   <script>
 const MODEL_NAME = "gemini-3.5-flash-lite";
+const FALLBACK_MODEL_NAME = "gemini-3.1-flash-lite";
+// 503・429・500系（混雑・一時障害）の自動リトライ待ち時間（ミリ秒）
+const API_RETRY_DELAYS_MS = [2000, 4000, 8000];
 const STORAGE_API_KEY = "exam_maker_gemini_api_key_v1";
 const STORAGE_BEST_SCORE = "exam_maker_best_score_v1";
 
@@ -1133,48 +1136,69 @@ function renderResultStats() {
 // 解析・検証に失敗したら1回だけ自動リトライし、それでもだめなら
 // 分かりやすいエラーを表示する（切れた断片を問題文として表示しない）。
 
-const QUESTION_SET_SCHEMA = {
-  type: "OBJECT",
-  properties: {
-    questions: {
-      type: "ARRAY",
-      items: {
-        type: "OBJECT",
-        properties: {
-          unit: { type: "STRING" },
-          type: { type: "STRING", enum: ["choice", "text"] },
-          question: { type: "STRING" },
-          choices: { type: "ARRAY", items: { type: "STRING" } },
-          correctIndex: { type: "INTEGER" },
-          answer: { type: "STRING" },
-          explanation: { type: "STRING" },
-          trap: { type: "STRING" },
+// 出題形式に合わせてスキーマ自体を絞る。
+// 4択設定なら type は "choice" のみ・選択肢はちょうど4つ、
+// 記述式設定なら type は "text" のみ・選択肢は空、という形しか返せなくする。
+function buildQuestionSetSchema(format, totalQuestions) {
+  const isChoiceOnly = format.startsWith("4択問題");
+  const isTextOnly = format.startsWith("記述式");
+  return {
+    type: "OBJECT",
+    properties: {
+      questions: {
+        type: "ARRAY",
+        minItems: totalQuestions,
+        maxItems: totalQuestions,
+        items: {
+          type: "OBJECT",
+          properties: {
+            unit: { type: "STRING" },
+            type: {
+              type: "STRING",
+              enum: isChoiceOnly ? ["choice"] : isTextOnly ? ["text"] : ["choice", "text"],
+            },
+            question: { type: "STRING" },
+            choices: {
+              type: "ARRAY",
+              items: { type: "STRING" },
+              minItems: isTextOnly ? 0 : isChoiceOnly ? 4 : 0,
+              maxItems: isTextOnly ? 0 : 4,
+            },
+            correctIndex: {
+              type: "INTEGER",
+              minimum: isTextOnly ? -1 : isChoiceOnly ? 0 : -1,
+              maximum: isTextOnly ? -1 : 3,
+            },
+            answer: { type: "STRING" },
+            explanation: { type: "STRING" },
+            trap: { type: "STRING" },
+          },
+          required: [
+            "unit",
+            "type",
+            "question",
+            "choices",
+            "correctIndex",
+            "answer",
+            "explanation",
+            "trap",
+          ],
+          propertyOrdering: [
+            "unit",
+            "type",
+            "question",
+            "choices",
+            "correctIndex",
+            "answer",
+            "explanation",
+            "trap",
+          ],
         },
-        required: [
-          "unit",
-          "type",
-          "question",
-          "choices",
-          "correctIndex",
-          "answer",
-          "explanation",
-          "trap",
-        ],
-        propertyOrdering: [
-          "unit",
-          "type",
-          "question",
-          "choices",
-          "correctIndex",
-          "answer",
-          "explanation",
-          "trap",
-        ],
       },
     },
-  },
-  required: ["questions"],
-};
+    required: ["questions"],
+  };
+}
 
 const GRADE_SCHEMA = {
   type: "OBJECT",
@@ -1212,18 +1236,21 @@ function friendlyApiError(status, errText) {
   if (status === 429) {
     return "APIの利用上限に達しました。少し時間をおいてからもう一度お試しください。";
   }
+  if (status === 503 || status >= 500) {
+    return "モデルが混雑しています。少し時間をおいてからもう一度お試しください。";
+  }
   return `APIエラー (${status})${detail ? `: ${detail}` : ""}`;
 }
 
 // JSONを1回だけ取得する。解析できない場合は例外を投げる（リトライは呼び出し側）。
-async function callGeminiJsonOnce(systemInstruction, userPrompt, schema, options = {}) {
+async function callGeminiJsonOnce(systemInstruction, userPrompt, schema, options = {}, modelName = MODEL_NAME) {
   const activeKey = (state.apiKey || loadSavedApiKey() || "").trim();
   if (!activeKey) {
     throw new Error("APIキーが未設定です。「APIキーを設定」から入力してください。");
   }
   state.apiKey = activeKey;
 
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${MODEL_NAME}:generateContent?key=${encodeURIComponent(activeKey)}`;
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(activeKey)}`;
 
   const parts = [];
   if (options.includePdf && Array.isArray(state.pdfFiles) && state.pdfFiles.length > 0) {
@@ -1262,13 +1289,19 @@ async function callGeminiJsonOnce(systemInstruction, userPrompt, schema, options
       }),
     });
   } catch {
-    throw new Error(
+    const err = new Error(
       "APIに接続できませんでした。通信環境を確認するか、ブラウザで直接開いてお試しください。"
     );
+    err.retryable = true; // 一時的な通信失敗としてリトライ対象にする
+    throw err;
   }
 
   if (!response.ok) {
-    throw new Error(friendlyApiError(response.status, await response.text()));
+    const err = new Error(friendlyApiError(response.status, await response.text()));
+    err.status = response.status;
+    // 429（上限）・500系（混雑・一時障害）は待てば直ることが多い
+    err.retryable = response.status === 429 || response.status >= 500;
+    throw err;
   }
 
   const data = await response.json();
@@ -1290,12 +1323,61 @@ async function callGeminiJsonOnce(systemInstruction, userPrompt, schema, options
   }
 }
 
-// validate(parsed) が真値を返したらそれを採用。失敗したら1回だけ作り直す。
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function notifyApiStatus(options, message) {
+  if (options && typeof options.onStatus === "function") {
+    try {
+      options.onStatus(message);
+    } catch {
+      // 表示の失敗で処理を止めない
+    }
+  }
+}
+
+// 503・429・500系は数秒待って最大3回まで自動リトライし、
+// それでもだめならフォールバックモデルで1回だけ試す。
+async function callGeminiJsonWithRetry(systemInstruction, userPrompt, schema, options) {
+  let lastError = null;
+  for (let retry = 0; retry <= API_RETRY_DELAYS_MS.length; retry++) {
+    try {
+      return await callGeminiJsonOnce(systemInstruction, userPrompt, schema, options);
+    } catch (err) {
+      lastError = err;
+      if (!err.retryable) throw err;
+      if (retry < API_RETRY_DELAYS_MS.length) {
+        const waitSec = Math.round(API_RETRY_DELAYS_MS[retry] / 1000);
+        notifyApiStatus(
+          options,
+          `モデルが混雑しています。${waitSec}秒待って再試行中...（${retry + 1}/${API_RETRY_DELAYS_MS.length}回目）`
+        );
+        await sleepMs(API_RETRY_DELAYS_MS[retry]);
+      }
+    }
+  }
+  // 通常モデルが混雑し続けている場合は、別モデルで1回だけ試す
+  notifyApiStatus(options, "混雑が続いているため、別のモデルで再試行中...");
+  try {
+    return await callGeminiJsonOnce(
+      systemInstruction,
+      userPrompt,
+      schema,
+      options,
+      FALLBACK_MODEL_NAME
+    );
+  } catch (err) {
+    throw err.retryable && lastError ? lastError : err;
+  }
+}
+
+// validate(parsed) が真値を返したらそれを採用。形式が崩れていたら1回だけ作り直す。
 async function callGeminiJson(systemInstruction, userPrompt, schema, options, validate) {
   let lastError = null;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const parsed = await callGeminiJsonOnce(
+      const parsed = await callGeminiJsonWithRetry(
         systemInstruction,
         userPrompt,
         schema,
@@ -1304,10 +1386,13 @@ async function callGeminiJson(systemInstruction, userPrompt, schema, options, va
       const validated = validate ? validate(parsed) : parsed;
       if (validated) return validated;
       lastError = new Error("応答の形式が想定と違いました。");
+      if (attempt === 0) {
+        notifyApiStatus(options, "問題の形式が崩れていたため、作り直しています...");
+      }
     } catch (err) {
       lastError = err;
-      // APIキー不正・上限などのHTTPエラーは作り直しても直らないので即終了
-      if (/^APIエラー|^APIキーが|^APIの利用上限|^APIに接続/.test(err.message)) {
+      // リトライ済みのHTTPエラー・APIキー不正は作り直しても直らないので即終了
+      if (err.retryable || err.status || /^APIキーが/.test(err.message)) {
         throw err;
       }
     }
@@ -1334,51 +1419,112 @@ function getBaseSystemInstruction() {
 `.trim();
 }
 
-// 生成された問題配列を検証・正規化する。使える問題だけを返す。
+// 問題文の中に「1. ...」「2. ...」のような選択肢が埋め込まれていたら取り除く。
+// 取り除けない形（1行に選択肢が並んでいる等）なら null を返して再生成対象にする。
+const EMBEDDED_CHOICE_LINE =
+  /^\s*(?:[1-4]\s*[.)．:：]|[①②③④]|[A-Da-d]\s*[.)．:：]|[ア-エ]\s*[.)．:：])\s*\S/;
+
+function stripEmbeddedChoices(questionText) {
+  const lines = String(questionText).split(/\r?\n/);
+  const choiceLineCount = lines.filter((line) => EMBEDDED_CHOICE_LINE.test(line)).length;
+  let cleaned = questionText;
+  if (choiceLineCount >= 2) {
+    cleaned = lines
+      .filter((line) => !EMBEDDED_CHOICE_LINE.test(line))
+      .join("\n")
+      .trim();
+  }
+  // 1行の中に「1. 〜 2. 〜」と並んでいる形は安全に切り分けられないので再生成
+  if (/(?:^|\s)1\s*[.)．:：][\s\S]*\s2\s*[.)．:：]/.test(cleaned)) return null;
+  if (cleaned.trim().length < 10) return null;
+  return cleaned.trim();
+}
+
+function stripChoiceNumbering(choiceText) {
+  return String(choiceText)
+    .trim()
+    .replace(/^(?:[1-4]\s*[.)．:：]|[①②③④]\s*|[A-Da-d]\s*[.)．:：]|[ア-エ]\s*[.)．:：])\s*/, "")
+    .trim();
+}
+
+// 生成された問題配列を検証・正規化する。形式に合わない問題は捨てる（再生成対象）。
 function normalizeQuestions(parsed, format) {
   const list = Array.isArray(parsed?.questions) ? parsed.questions : [];
   const normalized = [];
   for (const item of list) {
-    if (!item || typeof item.question !== "string" || item.question.trim().length < 10) {
-      continue;
-    }
-    let type = item.type === "text" ? "text" : "choice";
-    if (format.startsWith("4択問題")) type = "choice";
-    if (format.startsWith("記述式")) type = "text";
+    if (!item || typeof item.question !== "string") continue;
 
-    const choices = Array.isArray(item.choices)
-      ? item.choices.map((c) => formatMathText(String(c).trim())).filter(Boolean)
-      : [];
-    const correctIndex = Number(item.correctIndex);
+    // 形式は強制する。4択設定で記述式が混ざっていたら、その問題は使わない。
+    const type = item.type;
+    if (format.startsWith("4択問題") && type !== "choice") continue;
+    if (format.startsWith("記述式") && type !== "text") continue;
+    if (type !== "choice" && type !== "text") continue;
+
+    const question = stripEmbeddedChoices(formatMathText(item.question.trim()));
+    if (!question) continue;
+
+    const explanation = formatMathText(String(item.explanation || "").trim());
+    if (!explanation) continue;
+
+    let choices = [];
+    let correctIndex = -1;
+    let answer = formatMathText(String(item.answer || "").trim());
 
     if (type === "choice") {
+      if (!Array.isArray(item.choices)) continue;
+      choices = item.choices
+        .map((c) => stripChoiceNumbering(formatMathText(String(c).trim())))
+        .filter(Boolean);
+      correctIndex = Number(item.correctIndex);
       if (choices.length !== 4) continue;
+      if (new Set(choices).size !== 4) continue; // 重複した選択肢は使わない
       if (!Number.isInteger(correctIndex) || correctIndex < 0 || correctIndex > 3) {
         continue;
       }
+      answer = choices[correctIndex];
+    } else {
+      if (!answer) continue; // 記述式は模範解答がなければ採点できない
     }
+
     normalized.push({
       unit: formatMathText(String(item.unit || "総合").trim()) || "総合",
       type,
-      question: formatMathText(item.question.trim()),
-      choices: type === "choice" ? choices : [],
-      correctIndex: type === "choice" ? correctIndex : -1,
-      answer: formatMathText(String(item.answer || "").trim()),
-      explanation: formatMathText(String(item.explanation || "").trim()),
+      question,
+      choices,
+      correctIndex,
+      answer,
+      explanation,
       trap: formatMathText(String(item.trap || "").trim()),
     });
   }
   return normalized;
 }
 
-function formatInstruction(format) {
+// 問題セット全体が設定形式に合っているか（ミックスは両形式が混ざっていること）
+function questionSetMatchesFormat(questions, format, totalQuestions) {
+  if (!questions.length) return false;
   if (format.startsWith("4択問題")) {
-    return '全問 type は "choice" にし、choices に4つの選択肢、correctIndex に正解の番号（0〜3）、answer に正解の選択肢の文を入れること。';
+    return questions.every((q) => q.type === "choice" && q.choices.length === 4);
   }
   if (format.startsWith("記述式")) {
-    return '全問 type は "text" にし、choices は空配列、correctIndex は -1、answer に模範解答（簡潔に）を入れること。';
+    return questions.every((q) => q.type === "text");
   }
-  return 'type は "choice" と "text" を半分程度ずつ混ぜること。choice は choices に4つの選択肢と correctIndex（0〜3）、text は choices 空配列・correctIndex -1 とし、answer には正解または模範解答を入れること。';
+  // ミックス：2問以上なら選択式と記述式の両方が入っていること
+  if (totalQuestions < 2) return true;
+  return (
+    questions.some((q) => q.type === "choice") &&
+    questions.some((q) => q.type === "text")
+  );
+}
+
+function formatInstruction(format) {
+  if (format.startsWith("4択問題")) {
+    return '全問 type は "choice" にし、choices に4つの選択肢、correctIndex に正解の番号（0〜3）、answer に正解の選択肢の文を入れること。question の中には選択肢を書かないこと（「1. 〜」「2. 〜」のような並べ方も禁止）。選択肢は choices 配列だけに入れること。';
+  }
+  if (format.startsWith("記述式")) {
+    return '全問 type は "text" にし、choices は空配列、correctIndex は -1、answer に模範解答（簡潔に）を入れること。question の中に選択肢を並べないこと。';
+  }
+  return 'type は "choice" と "text" を半分程度ずつ混ぜ、必ず両方を含めること。choice は choices に4つの選択肢と correctIndex（0〜3）、text は choices 空配列・correctIndex -1 とし、answer には正解または模範解答を入れること。question の中には選択肢を書かないこと（「1. 〜」「2. 〜」のような並べ方も禁止）。';
 }
 
 // 開始時に全問をまとめて生成する。資料を送るのはこの1回だけ。
@@ -1400,18 +1546,37 @@ ${state.materials || getPdfSummaryLabel()}
   const questions = await callGeminiJson(
     getBaseSystemInstruction(),
     prompt,
-    QUESTION_SET_SCHEMA,
-    { includePdf: true, maxOutputTokens: 8192, temperature: 0.7 },
+    buildQuestionSetSchema(state.format, state.totalQuestions),
+    {
+      includePdf: true,
+      maxOutputTokens: 8192,
+      temperature: 0.7,
+      onStatus: (message) => {
+        if (els.setupStatus) els.setupStatus.textContent = message;
+      },
+    },
     (parsed) => {
       const normalized = normalizeQuestions(parsed, state.format);
-      if (normalized.length > partial.length) partial = normalized;
-      return normalized.length >= state.totalQuestions
-        ? normalized.slice(0, state.totalQuestions)
+      if (
+        normalized.length > partial.length &&
+        questionSetMatchesFormat(normalized, state.format, state.totalQuestions)
+      ) {
+        partial = normalized;
+      }
+      if (normalized.length < state.totalQuestions) return null;
+      const sliced = normalized.slice(0, state.totalQuestions);
+      return questionSetMatchesFormat(sliced, state.format, state.totalQuestions)
+        ? sliced
         : null;
     }
   ).catch((err) => {
-    // リトライしても問題数が足りない場合は、使える分だけで開始する
-    if (partial.length >= 1 && !/^API/.test(err.message)) {
+    // 作り直しても問題数が足りない場合は、形式に合う使える分だけで開始する
+    if (
+      partial.length >= 1 &&
+      !err.retryable &&
+      !err.status &&
+      questionSetMatchesFormat(partial, state.format, state.totalQuestions)
+    ) {
       return partial;
     }
     throw err;
@@ -1679,7 +1844,14 @@ feedback は2〜3文で簡潔に。合っている点と不足している点を
       getBaseSystemInstruction(),
       prompt,
       GRADE_SCHEMA,
-      { includePdf: false, maxOutputTokens: 1024, temperature: 0.2 },
+      {
+        includePdf: false,
+        maxOutputTokens: 1024,
+        temperature: 0.2,
+        onStatus: (message) => {
+          els.quizStatus.textContent = message;
+        },
+      },
       (parsed) =>
         parsed &&
         ["correct", "partial", "incorrect"].includes(parsed.verdict) &&
@@ -1766,7 +1938,14 @@ async function showSummary() {
       getBaseSystemInstruction(),
       `小テストの結果から短い総括を作ってください。\n\n【結果】\n${historyLines}\n\nsummary は2〜3文で簡潔に。reviewPoints は優先して見直すべき復習ポイントを3点以内で短く。`,
       SUMMARY_SCHEMA,
-      { includePdf: false, maxOutputTokens: 1024, temperature: 0.4 },
+      {
+        includePdf: false,
+        maxOutputTokens: 1024,
+        temperature: 0.4,
+        onStatus: (message) => {
+          els.quizStatus.textContent = message;
+        },
+      },
       (parsed) =>
         parsed && typeof parsed.summary === "string" && parsed.summary.trim()
           ? {
