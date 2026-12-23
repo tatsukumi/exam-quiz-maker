@@ -247,7 +247,437 @@ textarea:focus {
 
 .status-text {
   margin: 10px 0 0;
-  font-size: 0.88rem;
+ /* 試験対策テストメーカー
+   メニュー選手権と同じ雰囲気: ダーク背景 + オレンジのアクセント、
+   大きなカードと大きなボタン、スマホで押しやすいレイアウト */
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+    "Hiragino Sans", "Noto Sans JP", sans-serif;
+  background: #111;
+  color: #eee;
+  line-height: 1.65;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 16px 12px 48px;
+}
+
+.container {
+  width: min(94vw, 640px);
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+}
+
+h1 {
+  margin: 10px 0 2px;
+  font-size: 26px;
+  text-align: center;
+  letter-spacing: 0.02em;
+}
+
+.subtitle {
+  margin: 0 0 6px;
+  color: #999;
+  font-size: 14px;
+  text-align: center;
+}
+
+h2 {
+  margin: 4px 0 12px;
+  font-size: 22px;
+  text-align: center;
+}
+
+h3 {
+  margin: 0 0 10px;
+  font-size: 16px;
+  color: #bbb;
+}
+
+/* カード（設定・問題・解説・結果） */
+.card,
+#setup-section,
+#quiz-section,
+#summary-section {
+  background: #1e1e1e;
+  border: 1px solid #333;
+  border-radius: 16px;
+  padding: 24px 22px;
+  margin-top: 14px;
+}
+
+.hidden {
+  display: none !important;
+}
+
+/* フォーム */
+.form-group {
+  margin-bottom: 16px;
+}
+
+label {
+  display: block;
+  font-weight: 700;
+  margin-bottom: 6px;
+  font-size: 14px;
+  color: #bbb;
+}
+
+input[type="password"],
+input[type="file"],
+select,
+textarea {
+  width: 100%;
+  padding: 14px;
+  border: 1px solid #444;
+  border-radius: 12px;
+  font-size: 16px; /* iOSでフォーカス時にズームしないサイズ */
+  font-family: inherit;
+  background: #242424;
+  color: #eee;
+}
+
+textarea {
+  line-height: 1.6;
+  resize: vertical;
+}
+
+input[type="password"]:focus,
+select:focus,
+textarea:focus {
+  outline: none;
+  border-color: #e8a33d;
+  box-shadow: 0 0 0 3px rgba(232, 163, 61, 0.25);
+}
+
+::placeholder {
+  color: #777;
+}
+
+.file-row {
+  display: flex;
+  gap: 10px;
+  align-items: stretch;
+  flex-wrap: wrap;
+}
+
+.file-row input[type="file"] {
+  flex: 1 1 220px;
+  padding: 12px;
+  font-size: 14px;
+}
+
+.hint-text {
+  margin: 6px 0 0;
+  font-size: 13px;
+  color: #999;
+}
+
+.status-text {
+  margin: 12px 0 0;
+  font-size: 14px;
+  color: #e8a33d;
+  text-align: center;
+  min-height: 1.4em;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* ボタン全般（メニュー選手権と同じ大きなボタン） */
+button {
+  font-size: 17px;
+  font-family: inherit;
+  padding: 16px;
+  border-radius: 12px;
+  border: 1px solid #444;
+  background: #242424;
+  color: #eee;
+  cursor: pointer;
+  text-align: center;
+  transition: border-color 0.15s ease, background-color 0.15s ease,
+    opacity 0.15s ease;
+  -webkit-tap-highlight-color: transparent;
+}
+
+button:hover:not(:disabled),
+button:active:not(:disabled) {
+  border-color: #e8a33d;
+  background: #3a2f1a;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* 主ボタン（開始・回答・次へ・再挑戦） */
+.big,
+#start-btn,
+#submit-answer-btn,
+#next-question-btn,
+#retry-wrong-btn {
+  background: #e8a33d;
+  border-color: #e8a33d;
+  color: #111;
+  font-weight: 700;
+  font-size: 18px;
+  width: 100%;
+}
+
+.big:hover:not(:disabled),
+#start-btn:hover:not(:disabled),
+#submit-answer-btn:hover:not(:disabled),
+#next-question-btn:hover:not(:disabled),
+#retry-wrong-btn:hover:not(:disabled) {
+  background: #f0b356;
+  border-color: #f0b356;
+}
+
+.api-key-toggle-btn {
+  width: 100%;
+  margin-bottom: 16px;
+  padding: 12px;
+  font-size: 15px;
+  border-radius: 999px;
+}
+
+.action-row {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.action-row button {
+  width: 100%;
+}
+
+/* 出題画面の上部バー */
+.quiz-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  color: #bbb;
+  margin-bottom: 10px;
+}
+
+#progress-label {
+  font-weight: 700;
+  color: #e8a33d;
+  font-size: 16px;
+}
+
+#reset-btn {
+  padding: 8px 14px;
+  font-size: 14px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+/* スコアボード＋タイマーバー */
+.scoreboard {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  color: #bbb;
+  font-size: 15px;
+  margin: 4px 0 8px;
+  flex-wrap: wrap;
+}
+
+.scoreboard-item strong {
+  color: #eee;
+  font-size: 18px;
+  margin-left: 2px;
+}
+
+#timer-value.timer-warning {
+  color: #e8a33d;
+}
+
+#timer-value.timer-expired {
+  color: #ff6b61;
+}
+
+#timer-bar-wrap {
+  height: 10px;
+  background: #333;
+  border-radius: 5px;
+  overflow: hidden;
+  margin-bottom: 16px;
+}
+
+#timer-bar {
+  height: 100%;
+  width: 100%;
+  background: #e8a33d;
+  border-radius: 5px;
+  transition: width 0.25s linear;
+}
+
+#timer-bar.timer-bar-warning {
+  background: #d97b2f;
+}
+
+#timer-bar.timer-bar-expired {
+  background: #b3261e;
+}
+
+/* 問題・解説の本文 */
+.content-box {
+  background: #242424;
+  border: 1px solid #333;
+  border-radius: 12px;
+  padding: 18px;
+  margin-bottom: 16px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 16px;
+}
+
+#question-content {
+  font-size: 19px;
+  font-weight: 600;
+  line-height: 1.7;
+  text-align: left;
+}
+
+#feedback-content {
+  border-color: #57451f;
+  background: #26211a;
+}
+
+.score-feedback {
+  font-weight: 700;
+  color: #111;
+  background: #e8a33d;
+  border-radius: 12px;
+  padding: 12px 16px;
+  margin: 0 0 14px;
+  text-align: center;
+  font-size: 16px;
+}
+
+/* 選択肢 */
+.choices-grid,
+.mcq-choices {
+  display: grid;
+  gap: 10px;
+  margin-bottom: 16px;
+}
+
+.choice-btn {
+  text-align: left;
+  font-size: 17px;
+  line-height: 1.5;
+  padding: 16px;
+}
+
+.choice-btn.sel {
+  border-color: #e8a33d;
+  background: #3a2f1a;
+}
+
+.choice-btn.correct {
+  background: #2e7d32 !important;
+  border-color: #2e7d32 !important;
+  color: #fff;
+}
+
+.choice-btn.wrong {
+  background: #b3261e !important;
+  border-color: #b3261e !important;
+  color: #fff;
+}
+
+/* 問題と回答の振り返り */
+.review-box {
+  background: #242424;
+  border: 1px solid #333;
+  border-radius: 12px;
+  padding: 14px 16px;
+  margin-bottom: 6px;
+}
+
+.review-box summary {
+  cursor: pointer;
+  font-weight: 700;
+  color: #bbb;
+  user-select: none;
+}
+
+.review-box .content-box {
+  margin: 12px 0 0;
+}
+
+/* 結果画面 */
+.result-stats {
+  text-align: center;
+  padding: 10px 0 4px;
+  margin-bottom: 14px;
+}
+
+.result-stats .rank {
+  font-size: 44px;
+  font-weight: 800;
+  line-height: 1.2;
+  color: #e8a33d;
+}
+
+.result-stats .stats-line {
+  margin: 8px 0;
+  font-size: 17px;
+}
+
+.result-stats .best-line {
+  margin: 8px 0 0;
+  color: #e8a33d;
+  font-weight: 700;
+}
+
+/* スマホ向け微調整 */
+@media (max-width: 480px) {
+  body {
+    padding: 10px 8px 40px;
+  }
+
+  h1 {
+    font-size: 22px;
+  }
+
+  #setup-section,
+  #quiz-section,
+  #summary-section {
+    padding: 18px 14px;
+    border-radius: 14px;
+  }
+
+  #question-content {
+    font-size: 17px;
+  }
+
+  button {
+    font-size: 16px;
+    padding: 15px 12px;
+  }
+
+  .scoreboard {
+    font-size: 13px;
+  }
+
+  .scoreboard-item strong {
+    font-size: 16px;
+  }
+}
+ font-size: 0.88rem;
   color: #4b5563;
 }
 
