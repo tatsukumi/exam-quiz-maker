@@ -11,8 +11,9 @@ const state = {
   difficulty: "",
   currentQuestion: 1,
   currentQuestionText: "",
-  pendingNextQuestion: "",
-  pendingSummary: "",
+  questions: [], // 事前生成した全問 [{unit,type,question,choices,correctIndex,answer,explanation,trap}]
+  currentIndex: 0,
+  answered: false,
   history: [],
   // 選手権モード
   mode: "normal", // "normal" | "championship"
@@ -352,19 +353,6 @@ function comboMultiplier(combo) {
   return 1.0;
 }
 
-// FEEDBACK内の判定文から正誤を読み取る。"incorrect" | "partial" | "pass" | "correct" | "unknown"
-function parseVerdict(feedback) {
-  const text = String(feedback || "");
-  const match = text.match(/判定[：:\s]*([^\n]+)/);
-  const target = match ? match[1] : text.slice(0, 200);
-  // 「不正解」は「正解」を含むので先に判定する
-  if (/不正解/.test(target)) return "incorrect";
-  if (/惜しい|部分点/.test(target)) return "partial";
-  if (/パス/.test(target)) return "pass";
-  if (/正解/.test(target)) return "correct";
-  return "unknown";
-}
-
 function updateScoreboard() {
   if (!els.scoreboard) return;
   els.scoreboard.classList.toggle("hidden", !isChampionship());
@@ -546,7 +534,95 @@ function renderResultStats() {
   }
 }
 
-async function callGemini(systemInstruction, userPrompt, includePdf = false) {
+// ---- Gemini API（構造化出力 / JSON） ----
+// タグ方式の解析はやめ、responseSchema で決まった形のJSONだけを受け取る。
+// 解析・検証に失敗したら1回だけ自動リトライし、それでもだめなら
+// 分かりやすいエラーを表示する（切れた断片を問題文として表示しない）。
+
+const QUESTION_SET_SCHEMA = {
+  type: "OBJECT",
+  properties: {
+    questions: {
+      type: "ARRAY",
+      items: {
+        type: "OBJECT",
+        properties: {
+          unit: { type: "STRING" },
+          type: { type: "STRING", enum: ["choice", "text"] },
+          question: { type: "STRING" },
+          choices: { type: "ARRAY", items: { type: "STRING" } },
+          correctIndex: { type: "INTEGER" },
+          answer: { type: "STRING" },
+          explanation: { type: "STRING" },
+          trap: { type: "STRING" },
+        },
+        required: [
+          "unit",
+          "type",
+          "question",
+          "choices",
+          "correctIndex",
+          "answer",
+          "explanation",
+          "trap",
+        ],
+        propertyOrdering: [
+          "unit",
+          "type",
+          "question",
+          "choices",
+          "correctIndex",
+          "answer",
+          "explanation",
+          "trap",
+        ],
+      },
+    },
+  },
+  required: ["questions"],
+};
+
+const GRADE_SCHEMA = {
+  type: "OBJECT",
+  properties: {
+    verdict: {
+      type: "STRING",
+      enum: ["correct", "partial", "incorrect"],
+    },
+    feedback: { type: "STRING" },
+  },
+  required: ["verdict", "feedback"],
+  propertyOrdering: ["verdict", "feedback"],
+};
+
+const SUMMARY_SCHEMA = {
+  type: "OBJECT",
+  properties: {
+    summary: { type: "STRING" },
+    reviewPoints: { type: "ARRAY", items: { type: "STRING" } },
+  },
+  required: ["summary", "reviewPoints"],
+  propertyOrdering: ["summary", "reviewPoints"],
+};
+
+function friendlyApiError(status, errText) {
+  let detail = "";
+  try {
+    detail = JSON.parse(errText)?.error?.message || "";
+  } catch {
+    detail = String(errText || "").slice(0, 200);
+  }
+  if (status === 400 && /api key/i.test(detail)) {
+    return "APIキーが正しくないようです。「APIキーを変更」から確認してください。";
+  }
+  if (status === 429) {
+    return "APIの利用上限に達しました。少し時間をおいてからもう一度お試しください。";
+  }
+  return `APIエラー (${status})${detail ? `: ${detail}` : ""}`;
+}
+
+// JSONを1回だけ取得する。解析できない場合は例外を投げる（リトライは呼び出し側）。
+async function callGeminiJsonOnce(systemInstruction, userPrompt, schema, options = {}) {
   const activeKey = (state.apiKey || loadSavedApiKey() || "").trim();
   if (!activeKey) {
     throw new Error("APIキーが未設定です。「APIキーを設定」から入力してください。");
@@ -556,7 +632,7 @@ async function callGemini(systemInstruction, userPrompt, includePdf = false) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${MODEL_NAME}:generateContent?key=${encodeURIComponent(activeKey)}`;
 
   const parts = [];
-  if (includePdf && Array.isArray(state.pdfFiles) && state.pdfFiles.length > 0) {
+  if (options.includePdf && Array.isArray(state.pdfFiles) && state.pdfFiles.length > 0) {
     for (const pdf of state.pdfFiles) {
       parts.push({
         inline_data: {
@@ -568,119 +644,208 @@ async function callGemini(systemInstruction, userPrompt, includePdf = false) {
   }
   parts.push({ text: userPrompt });
 
-  const response = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      system_instruction: {
-        parts: [{ text: systemInstruction }],
-      },
-      contents: [
-        {
-          role: "user",
-          parts,
+  let response;
+  try {
+    response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        system_instruction: {
+          parts: [{ text: systemInstruction }],
         },
-      ],
-    }),
-  });
+        generationConfig: {
+          responseMimeType: "application/json",
+          responseSchema: schema,
+          maxOutputTokens: options.maxOutputTokens || 8192,
+          temperature: options.temperature ?? 0.7,
+        },
+        contents: [
+          {
+            role: "user",
+            parts,
+          },
+        ],
+      }),
+    });
+  } catch {
+    throw new Error(
+      "APIに接続できませんでした。通信環境を確認するか、ブラウザで直接開いてお試しください。"
+    );
+  }
 
   if (!response.ok) {
-    const errText = await response.text();
-    throw new Error(`APIエラー (${response.status}): ${errText}`);
+    throw new Error(friendlyApiError(response.status, await response.text()));
   }
 
   const data = await response.json();
-  const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+  const candidate = data?.candidates?.[0];
+  const text = (candidate?.content?.parts || [])
+    .map((part) => part?.text || "")
+    .join("")
+    .trim();
   if (!text) {
     throw new Error("モデルからの応答が空でした。");
   }
-  return text.trim();
+  if (candidate?.finishReason === "MAX_TOKENS") {
+    throw new Error("応答が途中で切れてしまいました。");
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error("応答を読み取れませんでした。");
+  }
+}
+
+// validate(parsed) が真値を返したらそれを採用。失敗したら1回だけ作り直す。
+async function callGeminiJson(systemInstruction, userPrompt, schema, options, validate) {
+  let lastError = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const parsed = await callGeminiJsonOnce(
+        systemInstruction,
+        userPrompt,
+        schema,
+        options
+      );
+      const validated = validate ? validate(parsed) : parsed;
+      if (validated) return validated;
+      lastError = new Error("応答の形式が想定と違いました。");
+    } catch (err) {
+      lastError = err;
+      // APIキー不正・上限などのHTTPエラーは作り直しても直らないので即終了
+      if (/^APIエラー|^APIキーが|^APIの利用上限|^APIに接続/.test(err.message)) {
+        throw err;
+      }
+    }
+  }
+  throw new Error(
+    `${lastError ? lastError.message : "応答を読み取れませんでした。"}もう一度お試しください。`
+  );
 }
 
 function getBaseSystemInstruction() {
   return `
 あなたは大学の単位認定試験対策に特化した優秀な講師です。
-提供された講義資料や過去問情報をもとに、1問ずつの小テスト出題・採点・解説を行ってください。
+提供された講義資料や過去問情報をもとに、小テストの問題作成・採点を行ってください。
 
 基本ルール：
-- 出題傾向の分析や前置きは不要。指定されたタグの中身のみを簡潔に出力すること。
+- 出力は指定されたJSON形式のみ。前置きや説明文は書かないこと。
 - 数式や四則演算・対数・積分・総和は「$」や「\\times」「\\div」「\\int」「\\sum」「\\log」などのLaTeX記法を使わず、「×」「÷」「−」「∫」「∑」「log」「ln」「²」「³」などの通常表記で書くこと。
 - 定積分の区間は「∫(0→2) (3x² − 4x + 1) dx」のように下端→上端の形で書き、原始関数の角括弧の区間も「[...](0→4)」のように下端→上端の形で書くこと。
 - シグマの範囲は「∑(k=1→n) k(k+1)」のように下側→上側の形で書くこと。
 - 対数は「log_2(8)」や「ln(x)」のように分かりやすく表すこと。
-- 4択問題を出題する場合は、各選択肢を独立した行で「1. 〜」「2. 〜」「3. 〜」「4. 〜」（または「A. 〜」〜「D. 〜」）のように明確に並べること。同じ選択肢リストを重複して出力しないこと。
+- 解説は簡潔に。結論と理由を2〜4文（150字程度）で書き、計算問題では途中式と単位を短く示すこと。ひっかけ注意は1文だけにすること。
 - 4択問題の誤答候補は甘くしないこと。明らかに違う選択肢や、資料と無関係な用語・数値は並べない。誤答は資料内に出てくる近い用語・数値・単位や、よくある勘違い・計算ミスから作り、正解と単位・形式・桁数・長さをそろえること。覚えていないと消去法だけでは解けない問題にし、正解は必ず1つだけにすること。正解の位置は問題ごとにばらつかせること。
-- 資料外の知識を補足する場合は「※資料外補足」と明示すること。
-- 計算問題や数式では、立式・変形・単位・ひっかけポイントをわかりやすく示すこと。
+- 資料外の知識を補足する場合は解説の中で「※資料外補足」と明示すること。
 `.trim();
 }
 
-function extractTag(text, tagName) {
-  const closedRegex = new RegExp(`<${tagName}>([\\s\\S]*?)<\\/${tagName}>`, "i");
-  const closedMatch = text.match(closedRegex);
-  if (closedMatch) {
-    return closedMatch[1].trim();
-  }
+// 生成された問題配列を検証・正規化する。使える問題だけを返す。
+function normalizeQuestions(parsed, format) {
+  const list = Array.isArray(parsed?.questions) ? parsed.questions : [];
+  const normalized = [];
+  for (const item of list) {
+    if (!item || typeof item.question !== "string" || item.question.trim().length < 10) {
+      continue;
+    }
+    let type = item.type === "text" ? "text" : "choice";
+    if (format.startsWith("4択問題")) type = "choice";
+    if (format.startsWith("記述式")) type = "text";
 
-  const openRegex = new RegExp(`<${tagName}>([\\s\\S]*)`, "i");
-  const openMatch = text.match(openRegex);
-  if (!openMatch) return "";
+    const choices = Array.isArray(item.choices)
+      ? item.choices.map((c) => formatMathText(String(c).trim())).filter(Boolean)
+      : [];
+    const correctIndex = Number(item.correctIndex);
 
-  return openMatch[1]
-    .replace(/<(?:FEEDBACK|NEXT_QUESTION|SUMMARY|QUESTION)[\s\S]*$/i, "")
-    .trim();
-}
-
-function parseMcqChoices(questionText) {
-  const lines = questionText
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-
-  const patterns = [
-    /^(?:[1-4])[.)．:：]\s*(.+)$/,
-    /^(?:[①②③④])[.．:：\s]*\s*(.+)$/,
-    /^(?:[A-Da-d])[.)．:：]\s*(.+)$/,
-    /^(?:[ア-エ])[.)．:：]\s*(.+)$/,
-  ];
-
-  for (const regex of patterns) {
-    const matched = [];
-    for (const line of lines) {
-      const m = line.match(regex);
-      if (m) {
-        matched.push({
-          rawLine: line,
-          label: line.slice(0, 1).toUpperCase(),
-          text: m[1].trim(),
-        });
+    if (type === "choice") {
+      if (choices.length !== 4) continue;
+      if (!Number.isInteger(correctIndex) || correctIndex < 0 || correctIndex > 3) {
+        continue;
       }
     }
-    if (matched.length >= 4) {
-      return matched.slice(0, 4);
-    }
+    normalized.push({
+      unit: formatMathText(String(item.unit || "総合").trim()) || "総合",
+      type,
+      question: formatMathText(item.question.trim()),
+      choices: type === "choice" ? choices : [],
+      correctIndex: type === "choice" ? correctIndex : -1,
+      answer: formatMathText(String(item.answer || "").trim()),
+      explanation: formatMathText(String(item.explanation || "").trim()),
+      trap: formatMathText(String(item.trap || "").trim()),
+    });
   }
-
-  return [];
+  return normalized;
 }
 
-function renderAnswerUI(questionText) {
-  const choices = parseMcqChoices(questionText);
-  els.mcqChoices.innerHTML = "";
+function formatInstruction(format) {
+  if (format.startsWith("4択問題")) {
+    return '全問 type は "choice" にし、choices に4つの選択肢、correctIndex に正解の番号（0〜3）、answer に正解の選択肢の文を入れること。';
+  }
+  if (format.startsWith("記述式")) {
+    return '全問 type は "text" にし、choices は空配列、correctIndex は -1、answer に模範解答（簡潔に）を入れること。';
+  }
+  return 'type は "choice" と "text" を半分程度ずつ混ぜること。choice は choices に4つの選択肢と correctIndex（0〜3）、text は choices 空配列・correctIndex -1 とし、answer には正解または模範解答を入れること。';
+}
 
-  if (choices.length === 4) {
-    choices.forEach((choice, idx) => {
-      const cleanText = formatMathText(choice.text);
+// 開始時に全問をまとめて生成する。資料を送るのはこの1回だけ。
+async function generateAllQuestions() {
+  const prompt = `
+添付されたPDF資料（${state.pdfFiles.length}件）および以下のテキスト情報をもとに、小テストを全${state.totalQuestions}問まとめて作成してください。出題傾向の分析は不要です。
+
+【条件】
+- 出題形式：${state.format}。${formatInstruction(state.format)}
+- 難易度：${state.difficulty}
+- 全${state.totalQuestions}問を questions 配列にちょうど${state.totalQuestions}件入れること。単元や切り口が被りすぎないようにすること。
+- 各問題に unit（対象単元）、question（問題文。選択肢は含めない）、explanation（簡潔な解説）、trap（ひっかけ注意を1文。なければ空文字）を入れること。
+
+【補足テキスト資料】
+${state.materials || getPdfSummaryLabel()}
+`.trim();
+
+  let partial = [];
+  const questions = await callGeminiJson(
+    getBaseSystemInstruction(),
+    prompt,
+    QUESTION_SET_SCHEMA,
+    { includePdf: true, maxOutputTokens: 8192, temperature: 0.7 },
+    (parsed) => {
+      const normalized = normalizeQuestions(parsed, state.format);
+      if (normalized.length > partial.length) partial = normalized;
+      return normalized.length >= state.totalQuestions
+        ? normalized.slice(0, state.totalQuestions)
+        : null;
+    }
+  ).catch((err) => {
+    // リトライしても問題数が足りない場合は、使える分だけで開始する
+    if (partial.length >= 1 && !/^API/.test(err.message)) {
+      return partial;
+    }
+    throw err;
+  });
+  return questions;
+}
+
+function currentQuestionObj() {
+  return state.questions[state.currentIndex] || null;
+}
+
+function questionDisplayText(q) {
+  return `【対象単元】${q.unit}\n${q.question}`;
+}
+
+function renderAnswerUI(q) {
+  els.mcqChoices.innerHTML = "";
+  if (q.type === "choice") {
+    q.choices.forEach((choice, idx) => {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "choice-btn";
-      btn.innerHTML = `${idx + 1}. ${renderMathHtml(cleanText)}`;
+      btn.innerHTML = `${idx + 1}. ${renderMathHtml(choice)}`;
       btn.addEventListener("click", () => {
-        submitAnswer(`${idx + 1}. ${cleanText}`);
+        submitChoiceAnswer(idx);
       });
       els.mcqChoices.appendChild(btn);
     });
-
     els.mcqChoices.classList.remove("hidden");
     els.textAnswerField.classList.add("hidden");
     els.submitAnswerBtn.classList.add("hidden");
@@ -700,18 +865,21 @@ function setAnswerButtonsDisabled(disabled) {
   });
 }
 
-function showQuestionPhase(questionText) {
-  const formattedQuestion = formatMathText(questionText);
-  state.currentQuestionText = formattedQuestion;
+function showQuestionPhase() {
+  const q = currentQuestionObj();
+  if (!q) return;
+  state.answered = false;
+  state.currentQuestion = state.currentIndex + 1;
+  state.currentQuestionText = questionDisplayText(q);
   els.progressLabel.textContent = `第${state.currentQuestion}問 / 全${state.totalQuestions}問`;
-  setMathContent(els.questionContent, formattedQuestion);
+  setMathContent(els.questionContent, state.currentQuestionText);
   els.answerInput.value = "";
   els.quizStatus.textContent = "";
   if (els.questionReviewBox) {
     els.questionReviewBox.open = false;
   }
   setAnswerButtonsDisabled(false);
-  renderAnswerUI(formattedQuestion);
+  renderAnswerUI(q);
   els.feedbackPhase.classList.add("hidden");
   els.questionPhase.classList.remove("hidden");
   updateScoreboard();
@@ -764,41 +932,14 @@ async function startSession() {
   state.format = els.formatSelect.value;
   state.totalQuestions = Number(els.questionCount.value);
   state.difficulty = els.difficultySelect.value;
-  state.currentQuestion = 1;
-  state.pendingNextQuestion = "";
-  state.pendingSummary = "";
-  state.history = [];
-  resetChampionshipState();
 
   els.startBtn.disabled = true;
-  els.setupStatus.textContent = "第1問を作成中...";
-
-  const prompt = `
-添付されたPDF資料（${state.pdfFiles.length}件）および以下のテキスト情報をもとに、「第1問 / 全${state.totalQuestions}問」を1問だけ作成してください。出題傾向の分析は不要です。
-
-【条件】
-- 出題形式：${state.format}
-- 難易度：${state.difficulty}
-- 数式・四則演算・対数・積分・総和はLaTeX記法を使わず、「×」「÷」「∫(下端→上端)」「[...](下端→上端)」「∑(下側→上側)」「log」「ln」「²」「³」などの通常表記で書くこと。
-- 4択の場合は誤答候補を甘くしないこと。資料内の近い用語・数値やよくある勘違いから誤答を作り、正解と単位・形式・桁数をそろえ、覚えていないと消去法だけでは解けない問題にすること。
-
-【出力フォーマット】
-<QUESTION>
-（対象単元・推定難易度を明記し、第1問を1問だけ出題。4択の場合は1.〜4.を各行に1回だけ明記）
-</QUESTION>
-
-【補足テキスト資料】
-${state.materials || getPdfSummaryLabel()}
-`.trim();
+  els.setupStatus.textContent = `全${state.totalQuestions}問をまとめて作成中...（最初だけ少し待ちます。その後は待ち時間なしで解けます）`;
 
   try {
-    const raw = await callGemini(getBaseSystemInstruction(), prompt, true);
-    const question = extractTag(raw, "QUESTION") || raw;
-
-    els.setupSection.classList.add("hidden");
-    els.summarySection.classList.add("hidden");
-    els.quizSection.classList.remove("hidden");
-    showQuestionPhase(question);
+    const questions = await generateAllQuestions();
+    beginQuiz(questions);
+    els.setupStatus.textContent = "";
   } catch (err) {
     els.setupStatus.textContent = err.message;
   } finally {
@@ -806,118 +947,165 @@ ${state.materials || getPdfSummaryLabel()}
   }
 }
 
-async function submitAnswer(userAnswer) {
-  const isLastQuestion = state.currentQuestion >= state.totalQuestions;
-  // 回答した時点でタイマーを止め、残り時間を確定させる
+// 生成済み（または再利用する）問題でクイズを開始する
+function beginQuiz(questions) {
+  state.questions = questions;
+  state.totalQuestions = questions.length;
+  state.currentIndex = 0;
+  state.history = [];
+  resetChampionshipState();
+  els.setupSection.classList.add("hidden");
+  els.summarySection.classList.add("hidden");
+  els.quizSection.classList.remove("hidden");
+  showQuestionPhase();
+}
+
+function freezeTimer() {
   stopTimer();
   if (isChampionship() && state.timeLimitSec > 0 && !state.timedOut) {
     const elapsed = (Date.now() - state.questionStartedAt) / 1000;
     state.remainingSec = Math.max(0, state.timeLimitSec - elapsed);
     if (state.remainingSec <= 0) state.timedOut = true;
   }
+}
 
+const VERDICT_LABELS = {
+  correct: "正解",
+  partial: "惜しい（部分点）",
+  incorrect: "不正解",
+  pass: "パス",
+};
+
+// 採点結果を確定して解説画面へ。選択式・パスはここまでAPI待ちなし。
+function finalizeAnswer(verdict, feedbackText, userAnswer) {
+  const q = currentQuestionObj();
+  const scoreMessage = applyScore(verdict);
+  if (!isChampionship() && verdict === "correct") {
+    state.correctCount += 1;
+  }
+  state.history.push({
+    question: state.currentQuestionText,
+    questionObj: q,
+    answer: userAnswer,
+    feedback: feedbackText,
+    verdict,
+  });
+  if (els.scoreFeedback) {
+    els.scoreFeedback.textContent = scoreMessage;
+    els.scoreFeedback.classList.toggle("hidden", !scoreMessage);
+  }
+  setMathContent(els.feedbackContent, feedbackText);
+  els.nextQuestionBtn.textContent =
+    state.currentIndex >= state.totalQuestions - 1
+      ? "総括を見る"
+      : "次の問題へ進む";
+  if (els.reviewUserAnswer) {
+    setMathContent(els.reviewUserAnswer, userAnswer);
+  }
+  if (els.reviewQuestionContent) {
+    setMathContent(els.reviewQuestionContent, state.currentQuestionText);
+  }
+  if (els.questionReviewBox) {
+    els.questionReviewBox.open = false;
+  }
+  els.quizStatus.textContent = "";
+  els.questionPhase.classList.add("hidden");
+  els.feedbackPhase.classList.remove("hidden");
+  updateScoreboard();
+}
+
+function explanationBlock(q) {
+  const lines = [];
+  if (q.type === "choice") {
+    lines.push(`正解：${q.correctIndex + 1}. ${q.choices[q.correctIndex]}`);
+  } else if (q.answer) {
+    lines.push(`模範解答：${q.answer}`);
+  }
+  if (q.explanation) lines.push(`解説：${q.explanation}`);
+  if (q.trap) lines.push(`ひっかけ注意：${q.trap}`);
+  return lines.join("\n");
+}
+
+// 選択式はローカルで即採点（API待ちなし）
+function submitChoiceAnswer(choiceIndex) {
+  if (state.answered) return;
+  const q = currentQuestionObj();
+  if (!q || q.type !== "choice") return;
+  state.answered = true;
+  freezeTimer();
   setAnswerButtonsDisabled(true);
-  els.quizStatus.textContent = isLastQuestion
-    ? "最終問題を採点し、総括を作成中..."
-    : "採点・解説を作成中...";
+  const verdict = choiceIndex === q.correctIndex ? "correct" : "incorrect";
+  const userAnswer = `${choiceIndex + 1}. ${q.choices[choiceIndex]}`;
+  const feedback = `判定：${VERDICT_LABELS[verdict]}\n${explanationBlock(q)}`;
+  finalizeAnswer(verdict, feedback, userAnswer);
+}
 
-  const historySummary = state.history
-    .map((item, idx) => `第${idx + 1}問の回答: ${item.answer}`)
-    .join("\n");
+function submitPass() {
+  if (state.answered) return;
+  const q = currentQuestionObj();
+  if (!q) return;
+  state.answered = true;
+  freezeTimer();
+  setAnswerButtonsDisabled(true);
+  const feedback = `判定：パス\n${explanationBlock(q)}`;
+  finalizeAnswer("pass", feedback, "パス");
+}
+
+// 記述式だけ採点をAPIに投げる。資料は再送せず、出力は判定＋短い解説のみ。
+async function submitTextAnswer(userAnswer) {
+  if (state.answered) return;
+  const q = currentQuestionObj();
+  if (!q) return;
+  state.answered = true;
+  freezeTimer();
+  setAnswerButtonsDisabled(true);
+  els.quizStatus.textContent = "採点中...";
 
   const prompt = `
-【補足テキスト資料】
-${state.materials || getPdfSummaryLabel()}
+以下の記述式問題を採点してください。資料は送りません。模範解答と解説を基準に判定してください。
 
-【テスト設定】
-- 出題形式：${state.format}
-- 難易度：${state.difficulty}
-- 進行状況：第${state.currentQuestion}問 / 全${state.totalQuestions}問
+【問題】（単元：${q.unit}）
+${q.question}
 
-【これまでの回答履歴】
-${historySummary || "なし"}
+【模範解答】
+${q.answer || "（なし）"}
 
-【今回の問題】
-${state.currentQuestionText}
+【解説】
+${q.explanation || "（なし）"}
 
 【ユーザーの回答】
 ${userAnswer}
 
-以下の指示に従って簡潔に出力してください。数式・四則演算・対数・積分・総和はLaTeX記法（「$」「\\times」「\\div」「\\int」「\\sum」「\\log」など）を使わず、「×」「÷」「∫(下端→上端)」「[...](下端→上端)」「∑(下側→上側)」「log」「ln」「²」「³」などの通常表記で書いてください。
-1. <FEEDBACK> タグ内に、採点・解説を書いてください。
-   - 判定（正解 / 不正解 / 惜しい（部分点） / パス）は必ず1行目に「判定：正解」のように明記すること
-   - 解説（結論と理由、計算問題なら途中式・単位も明記）
-   - ひっかけ注意（1〜2行）
-${
-  isLastQuestion
-    ? `2. 今回は最終問題なので、続けて <SUMMARY> タグ内にセッション総括を書いてください。
-   - 正答率と、間違えた・パスした問題の単元一覧
-   - 優先して見直すべき復習ポイント（3点以内）`
-    : `2. 続けて <NEXT_QUESTION> タグ内に「第${state.currentQuestion + 1}問 / 全${state.totalQuestions}問」を1問だけ出題してください（これまでの問題と単元や切り口が被りすぎないようにすること。4択の場合は1.〜4.を各行に1回だけ明記し、誤答候補は資料内の近い用語・数値やよくある勘違いから作って甘くしないこと）。`
-}
+verdict は correct（正解）/ partial（惜しい・部分点）/ incorrect（不正解）のいずれか。
+feedback は2〜3文で簡潔に。合っている点と不足している点を短く指摘すること。
 `.trim();
 
   try {
-    const raw = await callGemini(getBaseSystemInstruction(), prompt, false);
-    const feedback = formatMathText(extractTag(raw, "FEEDBACK") || raw);
-    const verdict = parseVerdict(feedback);
-    const scoreMessage = applyScore(verdict);
-    if (!isChampionship() && verdict === "correct") {
-      state.correctCount += 1;
-    }
-
-    state.history.push({
-      question: state.currentQuestionText,
-      answer: userAnswer,
-      feedback,
-      verdict,
-    });
-
-    if (els.scoreFeedback) {
-      els.scoreFeedback.textContent = scoreMessage;
-      els.scoreFeedback.classList.toggle("hidden", !scoreMessage);
-    }
-    setMathContent(els.feedbackContent, feedback);
-
-    if (isLastQuestion) {
-      state.pendingSummary = formatMathText(extractTag(raw, "SUMMARY") || raw);
-      state.pendingNextQuestion = "";
-      els.nextQuestionBtn.textContent = "総括を見る";
-    } else {
-      const extractedNext = extractTag(raw, "NEXT_QUESTION");
-      if (extractedNext) {
-        state.pendingNextQuestion = formatMathText(extractedNext);
-      } else {
-        const afterFeedback = raw.replace(/<FEEDBACK>[\s\S]*?(?:<\/FEEDBACK>|$)/i, "").trim();
-        state.pendingNextQuestion = formatMathText(afterFeedback || raw);
-      }
-      state.pendingSummary = "";
-      els.nextQuestionBtn.textContent = "次の問題へ進む";
-    }
-
-    if (els.reviewUserAnswer) {
-      setMathContent(els.reviewUserAnswer, userAnswer);
-    }
-    if (els.reviewQuestionContent) {
-      setMathContent(els.reviewQuestionContent, state.currentQuestionText);
-    }
-    if (els.questionReviewBox) {
-      els.questionReviewBox.open = false;
-    }
-
-    els.quizStatus.textContent = "";
-    els.questionPhase.classList.add("hidden");
-    els.feedbackPhase.classList.remove("hidden");
-    updateScoreboard();
+    const result = await callGeminiJson(
+      getBaseSystemInstruction(),
+      prompt,
+      GRADE_SCHEMA,
+      { includePdf: false, maxOutputTokens: 1024, temperature: 0.2 },
+      (parsed) =>
+        parsed &&
+        ["correct", "partial", "incorrect"].includes(parsed.verdict) &&
+        typeof parsed.feedback === "string" &&
+        parsed.feedback.trim()
+          ? { verdict: parsed.verdict, feedback: formatMathText(parsed.feedback.trim()) }
+          : null
+    );
+    const feedback =
+      `判定：${VERDICT_LABELS[result.verdict]}\n${result.feedback}\n${explanationBlock(q)}`;
+    finalizeAnswer(result.verdict, feedback, userAnswer);
   } catch (err) {
+    state.answered = false;
     els.quizStatus.textContent = err.message;
-    // 採点に失敗した場合はタイマーを再開して回答し直せるようにする
+    setAnswerButtonsDisabled(false);
     if (isChampionship() && state.timeLimitSec > 0 && !state.timedOut) {
-      state.questionStartedAt = Date.now() - (state.timeLimitSec - state.remainingSec) * 1000;
+      state.questionStartedAt =
+        Date.now() - (state.timeLimitSec - state.remainingSec) * 1000;
       startTimerFromRemaining();
     }
-  } finally {
-    setAnswerButtonsDisabled(false);
   }
 }
 
@@ -945,111 +1133,126 @@ function handleAnswerSubmit() {
     els.quizStatus.textContent = "回答を入力するか、「パス」ボタンを押してください。";
     return;
   }
-  submitAnswer(userAnswer);
+  submitTextAnswer(userAnswer);
 }
 
 function handlePass() {
-  submitAnswer("パス");
+  submitPass();
+}
+
+// 総括は履歴（単元と判定だけ）からJSONで作る。失敗したらローカル生成に切り替える。
+function localSummaryText() {
+  const total = state.history.length;
+  const wrongUnits = wrongHistoryItems().map((item) => item.questionObj?.unit || "総合");
+  const lines = [
+    `正答率 ${total ? Math.round((state.correctCount / total) * 100) : 0}%（${state.correctCount}/${total}問）`,
+  ];
+  if (wrongUnits.length) {
+    lines.push(`間違えた・パスした単元：${[...new Set(wrongUnits)].join("、")}`);
+    lines.push("優先して見直すべき復習ポイント：上記の単元の解説を読み直すこと。");
+  } else {
+    lines.push("全問正解です。この調子で次の範囲に進みましょう。");
+  }
+  return lines.join("\n");
+}
+
+async function showSummary() {
+  stopTimer();
+  els.nextQuestionBtn.disabled = true;
+  els.quizStatus.textContent = "総括を作成中...";
+  let summaryText = localSummaryText();
+  try {
+    const historyLines = state.history
+      .map(
+        (item, idx) =>
+          `第${idx + 1}問 単元「${item.questionObj?.unit || "総合"}」判定：${VERDICT_LABELS[item.verdict] || item.verdict}`
+      )
+      .join("\n");
+    const result = await callGeminiJson(
+      getBaseSystemInstruction(),
+      `小テストの結果から短い総括を作ってください。\n\n【結果】\n${historyLines}\n\nsummary は2〜3文で簡潔に。reviewPoints は優先して見直すべき復習ポイントを3点以内で短く。`,
+      SUMMARY_SCHEMA,
+      { includePdf: false, maxOutputTokens: 1024, temperature: 0.4 },
+      (parsed) =>
+        parsed && typeof parsed.summary === "string" && parsed.summary.trim()
+          ? {
+              summary: formatMathText(parsed.summary.trim()),
+              reviewPoints: Array.isArray(parsed.reviewPoints)
+                ? parsed.reviewPoints.map((p) => formatMathText(String(p).trim())).filter(Boolean)
+                : [],
+            }
+          : null
+    );
+    summaryText = result.summary;
+    if (result.reviewPoints.length) {
+      summaryText +=
+        "\n\n優先して見直すべき復習ポイント：\n" +
+        result.reviewPoints.map((p) => `・${p}`).join("\n");
+    }
+  } catch {
+    // 総括が作れなくても結果画面は出す（ローカル生成の総括を使う）
+  } finally {
+    els.nextQuestionBtn.disabled = false;
+    els.quizStatus.textContent = "";
+  }
+  setMathContent(els.summaryContent, summaryText);
+  renderResultStats();
+  els.summaryStatus.textContent = "";
+  setSummaryButtonsDisabled(false);
+  els.quizSection.classList.add("hidden");
+  els.summarySection.classList.remove("hidden");
 }
 
 function handleNextStep() {
-  if (state.currentQuestion >= state.totalQuestions) {
-    stopTimer();
-    setMathContent(els.summaryContent, state.pendingSummary);
-    renderResultStats();
-    els.summaryStatus.textContent = "";
-    setSummaryButtonsDisabled(false);
-    els.quizSection.classList.add("hidden");
-    els.summarySection.classList.remove("hidden");
+  if (state.currentIndex >= state.totalQuestions - 1) {
+    showSummary();
     return;
   }
-
-  state.currentQuestion += 1;
-  showQuestionPhase(state.pendingNextQuestion);
+  state.currentIndex += 1;
+  showQuestionPhase();
 }
 
-async function startReviewSession(reviewItems, statusText, promptIntro, maxCount = 10) {
-  const reviewCount = Math.max(1, Math.min(reviewItems.length, maxCount));
-  state.currentQuestion = 1;
-  state.totalQuestions = reviewCount;
-  state.pendingNextQuestion = "";
-  state.pendingSummary = "";
-
-  const historyForReview = reviewItems
-    .map(
-      (item, idx) =>
-        `第${idx + 1}問\n問題: ${item.question}\n回答: ${item.answer}\n採点・解説: ${item.feedback}`
-    )
-    .join("\n\n");
-
-  state.history = [];
-  resetChampionshipState();
-
-  setSummaryButtonsDisabled(true);
-  els.summaryStatus.textContent = statusText;
-
-  const prompt = `
-${promptIntro}「第1問 / 全${state.totalQuestions}問」を1問だけ作成してください。出題傾向の分析は不要です。
-
-【条件】
-- 出題形式：${state.format}
-- 難易度：${state.difficulty}
-- 数式・四則演算・対数・積分・総和はLaTeX記法を使わず、「×」「÷」「∫(下端→上端)」「[...](下端→上端)」「∑(下側→上側)」「log」「ln」「²」「³」などの通常表記で書くこと。
-- 4択の場合は誤答候補を甘くしないこと。資料内の近い用語・数値やよくある勘違いから誤答を作り、正解と単位・形式・桁数をそろえること。
-
-【前回の問題・回答・採点履歴】
-${historyForReview}
-
-【出力フォーマット】
-<QUESTION>
-（対象単元・復習理由・推定難易度を明記し、第1問を1問だけ出題。4択の場合は1.〜4.を各行に1回だけ明記）
-</QUESTION>
-
-【補足テキスト資料】
-${state.materials || getPdfSummaryLabel()}
-`.trim();
-
-  try {
-    const raw = await callGemini(getBaseSystemInstruction(), prompt, false);
-    const question = extractTag(raw, "QUESTION") || raw;
-
-    els.summaryStatus.textContent = "";
-    els.summarySection.classList.add("hidden");
-    els.quizSection.classList.remove("hidden");
-    showQuestionPhase(question);
-  } catch (err) {
-    els.summaryStatus.textContent = err.message;
-  } finally {
-    setSummaryButtonsDisabled(false);
+// 再挑戦・復習は事前生成した問題を再利用する（API待ちなし）。
+// 選択肢の並びをシャッフルして、正解の位置だけ覚えるのを防ぐ。
+function cloneQuestionShuffled(q) {
+  const clone = { ...q, choices: [...q.choices] };
+  if (clone.type === "choice" && clone.choices.length === 4) {
+    const order = [0, 1, 2, 3];
+    for (let i = order.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [order[i], order[j]] = [order[j], order[i]];
+    }
+    clone.choices = order.map((idx) => q.choices[idx]);
+    clone.correctIndex = order.indexOf(q.correctIndex);
   }
+  return clone;
 }
 
-async function startWeaknessReview() {
+function startReuseSession(questionObjs) {
+  if (!questionObjs.length) return;
+  beginQuiz(questionObjs.map(cloneQuestionShuffled));
+}
+
+function startWeaknessReview() {
   if (!state.history.length) {
     resetToSetup();
     return;
   }
-  const reviewCount = Math.min(3, state.totalQuestions);
-  // 既存の挙動（最大3問）を維持する
-  await startReviewSession(
-    state.history.slice(),
-    "苦手・パス単元の復習テストを作成中...",
-    "これまでの小テスト結果をもとに、間違えた問題や「パス」した問題、理解が不十分だった単元を優先して復習する",
-    reviewCount
-  );
+  const wrong = wrongHistoryItems().map((item) => item.questionObj).filter(Boolean);
+  const targets = (wrong.length
+    ? wrong
+    : state.history.map((item) => item.questionObj).filter(Boolean)
+  ).slice(0, 3);
+  startReuseSession(targets);
 }
 
-async function startRetryWrong() {
-  const wrongItems = wrongHistoryItems();
-  if (!wrongItems.length) {
+function startRetryWrong() {
+  const wrong = wrongHistoryItems().map((item) => item.questionObj).filter(Boolean);
+  if (!wrong.length) {
     els.summaryStatus.textContent = "間違えた問題はありません。全問正解です！";
     return;
   }
-  await startReviewSession(
-    wrongItems,
-    "間違えた問題だけの再挑戦を作成中...",
-    "これまでの小テストで間違えた・惜しかった・パスした問題と同じ単元・切り口で、数値や聞き方を変えた類題を出題する復習テストとして、"
-  );
+  startReuseSession(wrong);
 }
 
 function clearSelectedFile() {
