@@ -403,6 +403,82 @@ button:disabled {
   font-weight: 700;
 }
 
+/* 問題生成中のローディング表示 */
+.loading-box {
+  margin-top: 16px;
+  background: #242424;
+  border: 1px solid #57451f;
+  border-radius: 12px;
+  padding: 16px;
+  text-align: center;
+}
+
+.loading-stage {
+  margin: 0 0 4px;
+  font-weight: 700;
+  color: #eee;
+}
+
+.loading-elapsed {
+  margin: 0 0 10px;
+  font-size: 14px;
+  color: #bbb;
+}
+
+.loading-bar-wrap {
+  height: 10px;
+  background: #333;
+  border-radius: 5px;
+  overflow: hidden;
+}
+
+.loading-bar {
+  height: 100%;
+  width: 0%;
+  background: #e8a33d;
+  border-radius: 5px;
+  transition: width 0.3s linear;
+}
+
+.loading-note {
+  margin: 10px 0 0;
+  font-size: 13px;
+  color: #999;
+}
+
+#retry-rest-btn {
+  margin-top: 14px;
+}
+
+/* 苦手克服モード（端末保存） */
+.weakness-box {
+  margin-top: 24px;
+  background: #1a1a1a;
+  border: 1px solid #57451f;
+  border-radius: 12px;
+  padding: 16px;
+}
+
+.weakness-box h3 {
+  margin: 0 0 8px;
+  color: #e8a33d;
+}
+
+.weakness-units {
+  margin: 4px 0 12px;
+  font-size: 14px;
+  color: #bbb;
+  overflow-wrap: anywhere;
+}
+
+.weakness-box .hint-text {
+  margin-top: 12px;
+}
+
+#weakness-clear-btn {
+  color: #e88a8a;
+}
+
 /* スマホ向け微調整 */
 @media (max-width: 480px) {
   body {
@@ -437,13 +513,12 @@ button:disabled {
     font-size: 16px;
   }
 }
-
   </style>
 </head>
 <body>
   <main class="container">
     <h1>🏆 試験対策テストメーカー</h1>
-    <p class="subtitle">講義資料から1問ずつ小テスト＆解説（ダーク版 v2026-12-24b）</p>
+    <p class="subtitle">講義資料から1問ずつ小テスト＆解説（ダーク版 v2026-12-24d）</p>
 
     <!-- 初期設定画面 -->
     <section id="setup-section" class="card">
@@ -517,7 +592,25 @@ button:disabled {
       </div>
 
       <button type="button" id="start-btn" class="big">小テストを開始する</button>
+      <div id="setup-loading" class="loading-box hidden" aria-live="polite">
+        <p id="setup-loading-stage" class="loading-stage">資料を読み込んでいます…</p>
+        <p id="setup-loading-elapsed" class="loading-elapsed">経過時間 0秒</p>
+        <div class="loading-bar-wrap"><div id="setup-loading-bar" class="loading-bar"></div></div>
+        <p class="loading-note">まず最初の2問を作ってすぐ開始し、残りは解いている間に作ります。</p>
+      </div>
       <p id="setup-status" class="status-text" aria-live="polite"></p>
+
+      <div id="weakness-box" class="weakness-box">
+        <h3>🎯 苦手克服モード</h3>
+        <p id="weakness-summary" class="status-text" aria-live="polite"></p>
+        <p id="weakness-units" class="weakness-units"></p>
+        <div class="action-row">
+          <button type="button" id="weakness-start-btn" class="big">保存した問題を解き直す</button>
+          <button type="button" id="weakness-similar-btn">似た問題を作る</button>
+          <button type="button" id="weakness-clear-btn">苦手データを全削除</button>
+        </div>
+        <p class="hint-text">間違えた問題はこの端末のブラウザに保存されます（最大200件）。2回連続で正解すると克服済みとして一覧から外れます。似た問題の生成にはAPIキーが必要です。</p>
+      </div>
     </section>
 
     <!-- 出題・採点画面 -->
@@ -571,6 +664,14 @@ button:disabled {
         </div>
       </div>
 
+      <div id="waiting-phase" class="loading-box hidden" aria-live="polite">
+        <p id="waiting-stage" class="loading-stage">残りの問題を作っています…</p>
+        <p id="waiting-elapsed" class="loading-elapsed">経過時間 0秒</p>
+        <div class="loading-bar-wrap"><div id="waiting-bar" class="loading-bar"></div></div>
+        <p id="waiting-note" class="loading-note">でき次第、自動で次の問題へ進みます。ここまでの結果はそのまま残ります。</p>
+        <button type="button" id="retry-rest-btn" class="big hidden">残りの問題をもう一度作る</button>
+      </div>
+
       <p id="quiz-status" class="status-text" aria-live="polite"></p>
     </section>
 
@@ -598,6 +699,8 @@ const FALLBACK_MODEL_NAME = "gemini-3.1-flash-lite";
 const API_RETRY_DELAYS_MS = [2000, 4000, 8000];
 const STORAGE_API_KEY = "exam_maker_gemini_api_key_v1";
 const STORAGE_BEST_SCORE = "exam_maker_best_score_v1";
+const STORAGE_WEAKNESS = "exam_maker_weakness_v1";
+const WEAKNESS_MAX_RECORDS = 200;
 
 const state = {
   apiKey: "",
@@ -608,8 +711,17 @@ const state = {
   difficulty: "",
   currentQuestion: 1,
   currentQuestionText: "",
-  questions: [], // 事前生成した全問 [{unit,type,question,choices,correctIndex,answer,explanation,trap}]
+  questions: [], // 生成済みの問題 [{unit,type,question,choices,correctIndex,answer,explanation,trap}]（残りは裏で追加される）
   currentIndex: 0,
+  // 先に2問だけ生成して開始し、残りを裏で生成するための管理
+  sessionId: 0, // セッションが変わるたびに増やし、古い裏生成の結果を捨てる
+  backgroundStatus: "idle", // "idle" | "pending" | "done" | "error"
+  backgroundError: null,
+  backgroundStartedAt: 0,
+  backgroundPromise: null,
+  waitingForRest: false,
+  // 問題生成の文脈（通常は講義資料、似た問題生成では苦手データ要約）
+  generationContext: null,
   answered: false,
   history: [],
   // 選手権モード
@@ -674,6 +786,21 @@ const els = {
   restartSameBtn: document.getElementById("restart-same-btn"),
   backToSetupBtn: document.getElementById("back-to-setup-btn"),
   summaryStatus: document.getElementById("summary-status"),
+  setupLoading: document.getElementById("setup-loading"),
+  setupLoadingStage: document.getElementById("setup-loading-stage"),
+  setupLoadingElapsed: document.getElementById("setup-loading-elapsed"),
+  setupLoadingBar: document.getElementById("setup-loading-bar"),
+  waitingPhase: document.getElementById("waiting-phase"),
+  waitingStage: document.getElementById("waiting-stage"),
+  waitingElapsed: document.getElementById("waiting-elapsed"),
+  waitingBar: document.getElementById("waiting-bar"),
+  waitingNote: document.getElementById("waiting-note"),
+  retryRestBtn: document.getElementById("retry-rest-btn"),
+  weaknessSummary: document.getElementById("weakness-summary"),
+  weaknessUnits: document.getElementById("weakness-units"),
+  weaknessStartBtn: document.getElementById("weakness-start-btn"),
+  weaknessSimilarBtn: document.getElementById("weakness-similar-btn"),
+  weaknessClearBtn: document.getElementById("weakness-clear-btn"),
 };
 
 function isChampionship() {
@@ -774,6 +901,157 @@ function saveBestScore(score) {
   } catch {
     // ストレージ制限時は無視
   }
+}
+
+// ---- 苦手克服モード（端末保存） ----
+// 間違えた問題を localStorage に貯め、解き直しと似た問題生成に使う。
+// 保存上限は200件。超えたら克服済みの古いもの、次に古いものから間引く。
+// 2回連続で正解したら克服済み（mastered）として一覧・件数から外す。
+// 克服済みの問題を再び間違えたら、苦手として復活する。
+
+function normalizeQuestionKey(questionText) {
+  return String(questionText || "")
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[\s。、,.・「」『』()（）[\]【】:：;；!?！？'"“”‘’]/g, "");
+}
+
+function loadWeaknessRecords() {
+  try {
+    const raw = localStorage.getItem(STORAGE_WEAKNESS);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (r) => r && typeof r.question === "string" && r.question.trim()
+    );
+  } catch {
+    return [];
+  }
+}
+
+function pruneWeaknessRecords(records) {
+  if (records.length <= WEAKNESS_MAX_RECORDS) return records;
+  const byOldest = (a, b) =>
+    (a.lastAskedAt || a.lastWrongAt || 0) - (b.lastAskedAt || b.lastWrongAt || 0);
+  const mastered = records.filter((r) => r.mastered).sort(byOldest);
+  const active = records.filter((r) => !r.mastered).sort(byOldest);
+  // 克服済みの古いものから先に間引き、それでも多ければ古い苦手から間引く
+  const kept = [...mastered, ...active].slice(
+    records.length - WEAKNESS_MAX_RECORDS
+  );
+  return kept;
+}
+
+function saveWeaknessRecords(records) {
+  try {
+    localStorage.setItem(
+      STORAGE_WEAKNESS,
+      JSON.stringify(pruneWeaknessRecords(records))
+    );
+  } catch {
+    // ストレージ制限時は無視（アプリは止めない）
+  }
+}
+
+function activeWeaknessRecords() {
+  return loadWeaknessRecords().filter((r) => !r.mastered);
+}
+
+// 採点結果を苦手データに反映する。
+// 不正解・部分点・パスは間違いとして記録し、正解は保存済みの場合のみ
+// 正解回数と連続正解を更新する（2回連続で克服済み）。
+function recordWeaknessResult(q, verdict) {
+  if (!q || !q.question) return;
+  try {
+    const records = loadWeaknessRecords();
+    const key = normalizeQuestionKey(q.question);
+    const now = Date.now();
+    let record = records.find(
+      (r) => normalizeQuestionKey(r.question) === key
+    );
+
+    if (verdict === "correct") {
+      if (!record) return; // 保存されていない問題の正解は記録しない
+      record.correctCount = (record.correctCount || 0) + 1;
+      record.correctStreak = (record.correctStreak || 0) + 1;
+      record.lastAskedAt = now;
+      if (record.correctStreak >= 2) {
+        record.mastered = true;
+      }
+    } else {
+      if (!record) {
+        record = {
+          unit: q.unit || "総合",
+          question: q.question,
+          choices: Array.isArray(q.choices) ? [...q.choices] : [],
+          correctIndex:
+            typeof q.correctIndex === "number" ? q.correctIndex : -1,
+          answer: q.answer || "",
+          explanation: q.explanation || "",
+          trap: q.trap || "",
+          type: q.type === "text" ? "text" : "choice",
+          wrongCount: 0,
+          correctCount: 0,
+          correctStreak: 0,
+          lastWrongAt: 0,
+          lastAskedAt: 0,
+          mastered: false,
+        };
+        records.push(record);
+      }
+      // 最新の問題内容（選択肢の並びなど）で上書きする
+      record.unit = q.unit || record.unit || "総合";
+      record.choices = Array.isArray(q.choices) ? [...q.choices] : [];
+      record.correctIndex =
+        typeof q.correctIndex === "number" ? q.correctIndex : -1;
+      record.answer = q.answer || record.answer || "";
+      record.explanation = q.explanation || record.explanation || "";
+      record.trap = q.trap || "";
+      record.type = q.type === "text" ? "text" : "choice";
+      record.wrongCount = (record.wrongCount || 0) + 1;
+      record.correctStreak = 0;
+      record.lastWrongAt = now;
+      record.lastAskedAt = now;
+      record.mastered = false;
+    }
+    saveWeaknessRecords(records);
+  } catch {
+    // 保存に失敗しても採点・進行は止めない
+  }
+}
+
+function weaknessTopUnits(records, limit = 5) {
+  const totals = new Map();
+  for (const r of records) {
+    const unit = r.unit || "総合";
+    totals.set(unit, (totals.get(unit) || 0) + (r.wrongCount || 0));
+  }
+  return [...totals.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, limit);
+}
+
+function renderWeaknessBox() {
+  if (!els.weaknessSummary) return;
+  const active = activeWeaknessRecords();
+  const hasData = active.length > 0;
+  if (hasData) {
+    els.weaknessSummary.textContent = `苦手な問題が${active.length}件保存されています。`;
+    if (els.weaknessUnits) {
+      const tops = weaknessTopUnits(active)
+        .map(([unit, count]) => `${unit}（間違い${count}回）`)
+        .join("、");
+      els.weaknessUnits.textContent = tops ? `苦手単元：${tops}` : "";
+    }
+  } else {
+    els.weaknessSummary.textContent =
+      "まだ苦手データがありません。小テストで間違えた問題がここに貯まります。";
+    if (els.weaknessUnits) els.weaknessUnits.textContent = "";
+  }
+  if (els.weaknessStartBtn) els.weaknessStartBtn.disabled = !hasData;
+  if (els.weaknessSimilarBtn) els.weaknessSimilarBtn.disabled = !hasData;
+  if (els.weaknessClearBtn) els.weaknessClearBtn.disabled = !hasData;
 }
 
 function setupApiKeyAutoMode() {
@@ -940,6 +1218,88 @@ function setMathContent(el, text) {
   if (!el) return;
   el.innerHTML = renderMathHtml(text);
 }
+
+// ---- 問題生成中のローディング表示 ----
+// 生成時間は正確に予測できないので、%は出さず経過時間と段階だけを示す。
+// バーはゆっくり進めて90%程度で頭打ちにし、完了までは100%にしない。
+function createLoadingIndicator(containerEl, stageEl, elapsedEl, barEl, stages) {
+  let timerId = null;
+  let startedAt = 0;
+  let stageOverride = "";
+
+  const render = () => {
+    const elapsedSec = Math.max(0, (Date.now() - startedAt) / 1000);
+    if (stageEl) {
+      let stage = stageOverride;
+      if (!stage) {
+        stage = stages[stages.length - 1].text;
+        for (const item of stages) {
+          if (elapsedSec < item.untilSec) {
+            stage = item.text;
+            break;
+          }
+        }
+      }
+      stageEl.textContent = stage;
+    }
+    if (elapsedEl) {
+      elapsedEl.textContent = `経過時間 ${Math.floor(elapsedSec)}秒`;
+    }
+    if (barEl) {
+      // 最初は少し速く、その後はゆっくり。90%を超えない。
+      const ratio = 0.9 * (1 - Math.exp(-elapsedSec / 14));
+      barEl.style.width = `${Math.min(90, Math.max(2, ratio * 100))}%`;
+    }
+  };
+
+  return {
+    start(fromTimestamp) {
+      this.stop();
+      startedAt = fromTimestamp || Date.now();
+      stageOverride = "";
+      if (containerEl) containerEl.classList.remove("hidden");
+      render();
+      timerId = setInterval(render, 250);
+    },
+    setStage(text) {
+      stageOverride = text || "";
+      render();
+    },
+    stop(hide = true) {
+      if (timerId !== null) {
+        clearInterval(timerId);
+        timerId = null;
+      }
+      if (hide && containerEl) containerEl.classList.add("hidden");
+    },
+    get running() {
+      return timerId !== null;
+    },
+  };
+}
+
+const setupLoading = createLoadingIndicator(
+  els.setupLoading,
+  els.setupLoadingStage,
+  els.setupLoadingElapsed,
+  els.setupLoadingBar,
+  [
+    { untilSec: 3, text: "資料を読み込んでいます…" },
+    { untilSec: 15, text: "問題を作っています…" },
+    { untilSec: Infinity, text: "選択肢と解説を整えています…" },
+  ]
+);
+
+const waitingLoading = createLoadingIndicator(
+  els.waitingPhase,
+  els.waitingStage,
+  els.waitingElapsed,
+  els.waitingBar,
+  [
+    { untilSec: 15, text: "残りの問題を作っています…" },
+    { untilSec: Infinity, text: "残りの問題の選択肢と解説を整えています…" },
+  ]
+);
 
 // ---- 選手権モード：スコア・コンボ・タイマー ----
 
@@ -1517,71 +1877,89 @@ function questionSetMatchesFormat(questions, format, totalQuestions) {
   );
 }
 
-function formatInstruction(format) {
+function formatInstruction(format, count) {
   if (format.startsWith("4択問題")) {
     return '全問 type は "choice" にし、choices に4つの選択肢、correctIndex に正解の番号（0〜3）、answer に正解の選択肢の文を入れること。question の中には選択肢を書かないこと（「1. 〜」「2. 〜」のような並べ方も禁止）。選択肢は choices 配列だけに入れること。';
   }
   if (format.startsWith("記述式")) {
     return '全問 type は "text" にし、choices は空配列、correctIndex は -1、answer に模範解答（簡潔に）を入れること。question の中に選択肢を並べないこと。';
   }
+  if (count < 2) {
+    return 'type は "choice" か "text" のどちらか1つにすること。choice は choices に4つの選択肢と correctIndex（0〜3）、text は choices 空配列・correctIndex -1 とし、answer には正解または模範解答を入れること。question の中には選択肢を書かないこと（「1. 〜」「2. 〜」のような並べ方も禁止）。';
+  }
   return 'type は "choice" と "text" を半分程度ずつ混ぜ、必ず両方を含めること。choice は choices に4つの選択肢と correctIndex（0〜3）、text は choices 空配列・correctIndex -1 とし、answer には正解または模範解答を入れること。question の中には選択肢を書かないこと（「1. 〜」「2. 〜」のような並べ方も禁止）。';
 }
 
-// 開始時に全問をまとめて生成する。資料を送るのはこの1回だけ。
-async function generateAllQuestions() {
+// 指定した問数だけ生成する。existingQuestions がある場合は、
+// そのテーマ・問題文と重複・類似しないよう指示に入れる（残りの裏生成用）。
+async function generateQuestionsBatch(count, existingQuestions, onStatus) {
+  const ctx = state.generationContext || {};
+  const format = ctx.format || state.format;
+  const difficulty = ctx.difficulty || state.difficulty;
+  const includePdf = ctx.includePdf !== false;
+  const materialsText =
+    typeof ctx.materials === "string" ? ctx.materials : state.materials;
+  const existing = Array.isArray(existingQuestions) ? existingQuestions : [];
+  const existingBlock = existing.length
+    ? `
+【すでに作成済みの問題（重複・類似を避けること）】
+以下と同じテーマ・同じ切り口・似た問題文の問題は作らないこと。別の単元や別の切り口から出題すること。
+${existing.map((q, idx) => `${idx + 1}. 単元「${q.unit}」: ${q.question}`).join("\n")}
+`
+    : "";
+  const sourceLabel = includePdf
+    ? `添付されたPDF資料（${state.pdfFiles.length}件）および以下のテキスト情報`
+    : "以下のテキスト情報";
   const prompt = `
-添付されたPDF資料（${state.pdfFiles.length}件）および以下のテキスト情報をもとに、小テストを全${state.totalQuestions}問まとめて作成してください。出題傾向の分析は不要です。
+${sourceLabel}をもとに、小テストを${count}問作成してください。出題傾向の分析は不要です。
 
 【条件】
-- 出題形式：${state.format}。${formatInstruction(state.format)}
-- 難易度：${state.difficulty}
-- 全${state.totalQuestions}問を questions 配列にちょうど${state.totalQuestions}件入れること。単元や切り口が被りすぎないようにすること。
+- 出題形式：${format}。${formatInstruction(format, count)}
+- 難易度：${difficulty}
+- ${count}問を questions 配列にちょうど${count}件入れること。単元や切り口が被りすぎないようにすること。
 - 各問題に unit（対象単元）、question（問題文。選択肢は含めない）、explanation（簡潔な解説）、trap（ひっかけ注意を1文。なければ空文字）を入れること。
-
+${existingBlock}
 【補足テキスト資料】
-${state.materials || getPdfSummaryLabel()}
+${materialsText || getPdfSummaryLabel()}
 `.trim();
 
   let partial = [];
   const questions = await callGeminiJson(
     getBaseSystemInstruction(),
     prompt,
-    buildQuestionSetSchema(state.format, state.totalQuestions),
+    buildQuestionSetSchema(format, count),
     {
-      includePdf: true,
+      includePdf,
       maxOutputTokens: 8192,
       temperature: 0.7,
-      onStatus: (message) => {
-        if (els.setupStatus) els.setupStatus.textContent = message;
-      },
+      onStatus,
     },
     (parsed) => {
-      const normalized = normalizeQuestions(parsed, state.format);
+      const normalized = normalizeQuestions(parsed, format);
       if (
         normalized.length > partial.length &&
-        questionSetMatchesFormat(normalized, state.format, state.totalQuestions)
+        questionSetMatchesFormat(normalized, format, count)
       ) {
         partial = normalized;
       }
-      if (normalized.length < state.totalQuestions) return null;
-      const sliced = normalized.slice(0, state.totalQuestions);
-      return questionSetMatchesFormat(sliced, state.format, state.totalQuestions)
-        ? sliced
-        : null;
+      if (normalized.length < count) return null;
+      const sliced = normalized.slice(0, count);
+      return questionSetMatchesFormat(sliced, format, count) ? sliced : null;
     }
   ).catch((err) => {
-    // 作り直しても問題数が足りない場合は、形式に合う使える分だけで開始する
+    // 作り直しても問題数が足りない場合は、形式に合う使える分を返す。
+    // 不足分は呼び出し側（裏生成）で追加生成して補う。
     if (
       partial.length >= 1 &&
       !err.retryable &&
       !err.status &&
-      questionSetMatchesFormat(partial, state.format, state.totalQuestions)
+      questionSetMatchesFormat(partial, format, count)
     ) {
       return partial;
     }
     throw err;
   });
-  return questions;
+  return questions.slice(0, count);
 }
 
 function currentQuestionObj() {
@@ -1640,6 +2018,7 @@ function showQuestionPhase() {
   setAnswerButtonsDisabled(false);
   renderAnswerUI(q);
   els.feedbackPhase.classList.add("hidden");
+  waitingLoading.stop();
   els.questionPhase.classList.remove("hidden");
   updateScoreboard();
   startTimer();
@@ -1691,32 +2070,155 @@ async function startSession() {
   state.format = els.formatSelect.value;
   state.totalQuestions = Number(els.questionCount.value);
   state.difficulty = els.difficultySelect.value;
+  state.generationContext = null; // 通常生成（講義資料から）
 
   els.startBtn.disabled = true;
-  els.setupStatus.textContent = `全${state.totalQuestions}問をまとめて作成中...（最初だけ少し待ちます。その後は待ち時間なしで解けます）`;
+  const sessionId = ++state.sessionId;
+  const targetTotal = state.totalQuestions;
+  const firstCount = Math.min(2, targetTotal);
+  els.setupStatus.textContent =
+    targetTotal > firstCount
+      ? `まず最初の${firstCount}問を作成中...（残りは解いている間に作ります）`
+      : `全${targetTotal}問を作成中...`;
+  setupLoading.start();
 
   try {
-    const questions = await generateAllQuestions();
-    beginQuiz(questions);
+    const questions = await generateQuestionsBatch(firstCount, [], (message) => {
+      if (els.setupStatus) els.setupStatus.textContent = message;
+    });
+    if (sessionId !== state.sessionId) return; // 途中で戻された場合は捨てる
+    beginQuiz(questions, targetTotal, sessionId);
     els.setupStatus.textContent = "";
+    if (state.questions.length < state.totalQuestions) {
+      startBackgroundGeneration(sessionId);
+    }
   } catch (err) {
-    els.setupStatus.textContent = err.message;
+    if (sessionId === state.sessionId && els.setupStatus) {
+      els.setupStatus.textContent = err.message;
+    }
   } finally {
+    setupLoading.stop();
     els.startBtn.disabled = false;
   }
 }
 
-// 生成済み（または再利用する）問題でクイズを開始する
-function beginQuiz(questions) {
+// 生成済み（または再利用する）問題でクイズを開始する。
+// targetTotal が questions.length より多い場合は、残りを裏で生成する前提。
+function beginQuiz(questions, targetTotal, sessionId) {
+  state.sessionId = sessionId ?? ++state.sessionId;
   state.questions = questions;
-  state.totalQuestions = questions.length;
+  state.totalQuestions = targetTotal ?? questions.length;
   state.currentIndex = 0;
   state.history = [];
+  state.backgroundStatus = "idle";
+  state.backgroundError = null;
+  state.backgroundPromise = null;
+  state.waitingForRest = false;
+  waitingLoading.stop();
+  if (els.retryRestBtn) els.retryRestBtn.classList.add("hidden");
   resetChampionshipState();
   els.setupSection.classList.add("hidden");
   els.summarySection.classList.add("hidden");
   els.quizSection.classList.remove("hidden");
   showQuestionPhase();
+}
+
+// 残りの問題を裏で生成する。既に作った問題を渡して重複・類似を避ける。
+// セッションが変わっていたら（設定に戻る・再開始など）結果は捨てる。
+function startBackgroundGeneration(sessionId) {
+  state.backgroundStatus = "pending";
+  state.backgroundError = null;
+  state.backgroundStartedAt = Date.now();
+  const promise = (async () => {
+    try {
+      let guard = 0;
+      while (state.questions.length < state.totalQuestions) {
+        if (sessionId !== state.sessionId) return;
+        if (++guard > 5) {
+          throw new Error("残りの問題を十分に作れませんでした。");
+        }
+        const remaining = state.totalQuestions - state.questions.length;
+        const batch = await generateQuestionsBatch(
+          remaining,
+          [...state.questions],
+          (message) => {
+            if (sessionId === state.sessionId && state.waitingForRest) {
+              waitingLoading.setStage(message);
+            }
+          }
+        );
+        if (sessionId !== state.sessionId) return;
+        if (!batch.length) {
+          throw new Error("残りの問題を作れませんでした。");
+        }
+        state.questions.push(...batch.slice(0, remaining));
+      }
+      if (sessionId !== state.sessionId) return;
+      state.backgroundStatus = "done";
+      if (state.waitingForRest) {
+        advanceAfterWaiting();
+      }
+    } catch (err) {
+      if (sessionId !== state.sessionId) return;
+      state.backgroundStatus = "error";
+      state.backgroundError = err;
+      if (state.waitingForRest) {
+        showWaitingError(err);
+      }
+    }
+  })();
+  state.backgroundPromise = promise;
+  return promise;
+}
+
+// 残りがまだできていない状態で次の問題へ進もうとしたときの待機表示
+function showWaitingPhase() {
+  state.waitingForRest = true;
+  stopTimer();
+  els.questionPhase.classList.add("hidden");
+  els.feedbackPhase.classList.add("hidden");
+  els.progressLabel.textContent = `第${state.currentIndex + 2}問 / 全${state.totalQuestions}問`;
+  els.quizStatus.textContent = "";
+  if (els.retryRestBtn) els.retryRestBtn.classList.add("hidden");
+  if (els.waitingNote) {
+    els.waitingNote.textContent =
+      "でき次第、自動で次の問題へ進みます。ここまでの結果はそのまま残ります。";
+  }
+  waitingLoading.start(); // 経過時間は待機開始から数える
+
+  if (state.backgroundStatus === "error" && state.backgroundError) {
+    showWaitingError(state.backgroundError);
+  } else if (state.backgroundStatus === "idle") {
+    startBackgroundGeneration(state.sessionId);
+  }
+}
+
+function showWaitingError(err) {
+  waitingLoading.setStage("残りの問題を作れませんでした。");
+  if (els.waitingNote) {
+    els.waitingNote.textContent = `${err.message} ここまでの結果はそのまま残ります。もう一度試してください。`;
+  }
+  if (els.retryRestBtn) els.retryRestBtn.classList.remove("hidden");
+}
+
+function advanceAfterWaiting() {
+  if (!state.waitingForRest) return;
+  if (state.currentIndex + 1 >= state.questions.length) return;
+  state.waitingForRest = false;
+  waitingLoading.stop();
+  state.currentIndex += 1;
+  showQuestionPhase();
+}
+
+function retryRestGeneration() {
+  if (state.backgroundStatus === "pending") return;
+  if (els.retryRestBtn) els.retryRestBtn.classList.add("hidden");
+  if (els.waitingNote) {
+    els.waitingNote.textContent =
+      "でき次第、自動で次の問題へ進みます。ここまでの結果はそのまま残ります。";
+  }
+  startBackgroundGeneration(state.sessionId);
+  waitingLoading.start();
 }
 
 function freezeTimer() {
@@ -1738,6 +2240,7 @@ const VERDICT_LABELS = {
 // 採点結果を確定して解説画面へ。選択式・パスはここまでAPI待ちなし。
 function finalizeAnswer(verdict, feedbackText, userAnswer) {
   const q = currentQuestionObj();
+  recordWeaknessResult(q, verdict);
   const scoreMessage = applyScore(verdict);
   if (!isChampionship() && verdict === "correct") {
     state.correctCount += 1;
@@ -1981,6 +2484,11 @@ function handleNextStep() {
     showSummary();
     return;
   }
+  if (state.currentIndex + 1 >= state.questions.length) {
+    // 次の問題がまだ裏生成中（または失敗）なので待機表示を出す
+    showWaitingPhase();
+    return;
+  }
   state.currentIndex += 1;
   showQuestionPhase();
 }
@@ -2028,6 +2536,178 @@ function startRetryWrong() {
   startReuseSession(wrong);
 }
 
+// ---- 苦手克服モードの開始 ----
+
+function shuffleArray(items) {
+  const arr = [...items];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+function applyModeFromSetup() {
+  state.mode = els.modeSelect ? els.modeSelect.value : "normal";
+  state.timeLimitSec = els.timeLimitSelect
+    ? Number(els.timeLimitSelect.value)
+    : 0;
+}
+
+// 保存済みの間違えた問題をシャッフルして再出題する（API不要で即開始）
+function startWeaknessMode() {
+  const active = activeWeaknessRecords();
+  if (!active.length) {
+    renderWeaknessBox();
+    if (els.setupStatus) {
+      els.setupStatus.textContent =
+        "まだ苦手データがありません。小テストで間違えた問題が貯まると使えます。";
+    }
+    return;
+  }
+  applyModeFromSetup();
+  state.generationContext = null;
+  const questionObjs = shuffleArray(active).map((r) => ({
+    unit: r.unit || "総合",
+    type: r.type === "text" ? "text" : "choice",
+    question: r.question,
+    choices: Array.isArray(r.choices) ? [...r.choices] : [],
+    correctIndex:
+      typeof r.correctIndex === "number" ? r.correctIndex : -1,
+    answer: r.answer || "",
+    explanation: r.explanation || "",
+    trap: r.trap || "",
+  }));
+  if (els.setupStatus) els.setupStatus.textContent = "";
+  startReuseSession(questionObjs);
+}
+
+// 苦手単元と間違えた問題の要約（似た問題生成の資料にする）
+function buildWeaknessMaterials(active) {
+  const tops = weaknessTopUnits(active, 10)
+    .map(([unit, count]) => `・${unit}（間違い${count}回）`)
+    .join("\n");
+  const sorted = [...active].sort(
+    (a, b) => (b.wrongCount || 0) - (a.wrongCount || 0)
+  );
+  const lines = sorted.slice(0, 20).map((r, idx) => {
+    const parts = [
+      `${idx + 1}. 単元「${r.unit || "総合"}」間違い${r.wrongCount || 0}回`,
+      `問題: ${r.question}`,
+    ];
+    if (r.answer) parts.push(`正解: ${r.answer}`);
+    if (r.explanation) parts.push(`解説: ${r.explanation}`);
+    if (r.trap) parts.push(`ひっかけ注意: ${r.trap}`);
+    return parts.join("\n");
+  });
+  return `
+以下は、学習者がこれまでに間違えた問題の記録です。同じ単元の理解を確認する新しい4択問題を作ってください。
+間違えた問題そのものや、問題文・選択肢がほぼ同じ問題は作らず、同じ単元・同じ考え方を別の切り口で問う問題にすること。
+
+【苦手単元（間違い回数順）】
+${tops}
+
+【間違えた問題の記録】
+${lines.join("\n\n")}
+`.trim().slice(0, 8000);
+}
+
+// 苦手単元の似た問題（新しい4択）をAPIで生成する。
+// 先に2問作って開始し、残りは裏で生成する既存の仕組みを再利用する。
+async function startWeaknessSimilar() {
+  const active = activeWeaknessRecords();
+  if (!active.length) {
+    renderWeaknessBox();
+    if (els.setupStatus) {
+      els.setupStatus.textContent =
+        "まだ苦手データがありません。小テストで間違えた問題が貯まると使えます。";
+    }
+    return;
+  }
+  const inputKey = els.apiKey ? els.apiKey.value.trim() : "";
+  const apiKey = inputKey || loadSavedApiKey();
+  if (!apiKey) {
+    if (els.setupStatus) {
+      els.setupStatus.textContent =
+        "似た問題を作るにはAPIキーが必要です。「APIキーを設定」から入力してください。保存した問題の解き直しはAPIキーなしでできます。";
+    }
+    return;
+  }
+  saveApiKey(apiKey);
+  state.apiKey = apiKey;
+  applyModeFromSetup();
+  state.format = "4択問題";
+  state.difficulty = els.difficultySelect
+    ? els.difficultySelect.value
+    : "標準（試験本番レベル）";
+  state.totalQuestions = els.questionCount
+    ? Number(els.questionCount.value)
+    : 5;
+  state.generationContext = {
+    format: "4択問題",
+    difficulty: state.difficulty,
+    includePdf: false,
+    materials: buildWeaknessMaterials(active),
+  };
+
+  const targetTotal = state.totalQuestions;
+  const firstCount = Math.min(2, targetTotal);
+  const sessionId = ++state.sessionId;
+  if (els.weaknessSimilarBtn) els.weaknessSimilarBtn.disabled = true;
+  if (els.weaknessStartBtn) els.weaknessStartBtn.disabled = true;
+  if (els.setupStatus) {
+    els.setupStatus.textContent =
+      targetTotal > firstCount
+        ? `苦手単元の似た問題をまず${firstCount}問作成中...（残りは解いている間に作ります）`
+        : `苦手単元の似た問題を${targetTotal}問作成中...`;
+  }
+  setupLoading.start();
+  try {
+    const questions = await generateQuestionsBatch(firstCount, [], (message) => {
+      if (els.setupStatus) els.setupStatus.textContent = message;
+    });
+    if (sessionId !== state.sessionId) return;
+    beginQuiz(questions, targetTotal, sessionId);
+    if (els.setupStatus) els.setupStatus.textContent = "";
+    if (state.questions.length < state.totalQuestions) {
+      startBackgroundGeneration(sessionId);
+    }
+  } catch (err) {
+    if (sessionId === state.sessionId && els.setupStatus) {
+      els.setupStatus.textContent = err.message;
+    }
+  } finally {
+    setupLoading.stop();
+    renderWeaknessBox();
+  }
+}
+
+function clearWeaknessData() {
+  const active = activeWeaknessRecords();
+  if (!active.length && !loadWeaknessRecords().length) {
+    renderWeaknessBox();
+    return;
+  }
+  let confirmed = false;
+  try {
+    confirmed = confirm(
+      "苦手データをすべて削除しますか？この操作は取り消せません。"
+    );
+  } catch {
+    confirmed = false;
+  }
+  if (!confirmed) return;
+  try {
+    localStorage.removeItem(STORAGE_WEAKNESS);
+  } catch {
+    // ストレージ制限時は無視
+  }
+  renderWeaknessBox();
+  if (els.setupStatus) {
+    els.setupStatus.textContent = "苦手データを削除しました。";
+  }
+}
+
 function clearSelectedFile() {
   if (els.fileInput) {
     els.fileInput.value = "";
@@ -2038,10 +2718,19 @@ function clearSelectedFile() {
 
 function resetToSetup() {
   stopTimer();
+  // 裏生成が残っていても、古いセッションの結果は混ざらないようにする
+  state.sessionId += 1;
+  state.backgroundStatus = "idle";
+  state.backgroundError = null;
+  state.backgroundPromise = null;
+  state.waitingForRest = false;
+  waitingLoading.stop();
+  setupLoading.stop();
   els.quizSection.classList.add("hidden");
   els.summarySection.classList.add("hidden");
   els.setupSection.classList.remove("hidden");
   els.setupStatus.textContent = "";
+  renderWeaknessBox();
 }
 
 async function handleFilesSelected(fileList) {
@@ -2108,6 +2797,7 @@ if (els.startBtn) els.startBtn.addEventListener("click", startSession);
 if (els.submitAnswerBtn) els.submitAnswerBtn.addEventListener("click", handleAnswerSubmit);
 if (els.passBtn) els.passBtn.addEventListener("click", handlePass);
 if (els.nextQuestionBtn) els.nextQuestionBtn.addEventListener("click", handleNextStep);
+if (els.retryRestBtn) els.retryRestBtn.addEventListener("click", retryRestGeneration);
 if (els.resetBtn) els.resetBtn.addEventListener("click", resetToSetup);
 if (els.weaknessReviewBtn) els.weaknessReviewBtn.addEventListener("click", startWeaknessReview);
 if (els.retryWrongBtn) {
@@ -2128,6 +2818,15 @@ if (els.backToSetupBtn) {
 if (els.clearFileBtn) {
   els.clearFileBtn.addEventListener("click", clearSelectedFile);
 }
+if (els.weaknessStartBtn) {
+  els.weaknessStartBtn.addEventListener("click", startWeaknessMode);
+}
+if (els.weaknessSimilarBtn) {
+  els.weaknessSimilarBtn.addEventListener("click", startWeaknessSimilar);
+}
+if (els.weaknessClearBtn) {
+  els.weaknessClearBtn.addEventListener("click", clearWeaknessData);
+}
 if (els.fileInput) {
   els.fileInput.multiple = true;
   els.fileInput.addEventListener("change", async (e) => {
@@ -2139,6 +2838,7 @@ if (els.fileInput) {
 safeInit(injectMathStyles);
 safeInit(setupApiKeyAutoMode);
 safeInit(setupModeSelect);
+safeInit(renderWeaknessBox);
 </script>
 </body>
 </html>
