@@ -5,6 +5,7 @@ const API_RETRY_DELAYS_MS = [2000, 4000, 8000];
 const STORAGE_API_KEY = "exam_maker_gemini_api_key_v1";
 const STORAGE_BEST_SCORE = "exam_maker_best_score_v1";
 const STORAGE_WEAKNESS = "exam_maker_weakness_v1";
+const STORAGE_GENERATION_TIMING = "exam_maker_generation_timing_v1";
 const WEAKNESS_MAX_RECORDS = 200;
 
 const state = {
@@ -23,6 +24,7 @@ const state = {
   backgroundStatus: "idle", // "idle" | "pending" | "done" | "error"
   backgroundError: null,
   backgroundStartedAt: 0,
+  backgroundEstimateSec: 0,
   backgroundPromise: null,
   waitingForRest: false,
   // 問題生成の文脈（通常は講義資料、似た問題生成では苦手データ要約）
@@ -524,22 +526,123 @@ function setMathContent(el, text) {
   el.innerHTML = renderMathHtml(text);
 }
 
+// ---- 生成所要時間の記録と目安（残り時間表示用） ----
+// 過去の生成にかかった時間を「1問あたり秒数」として保存し、
+// 次回の目安 = 基礎時間 + 1問あたり秒数 × 問題数（資料サイズで補正）で出す。
+// 記録がなければ初期目安（2問で約15秒）を使う。
+const GENERATION_BASE_SEC = 5;
+const GENERATION_DEFAULT_PER_QUESTION_SEC = 5;
+
+function loadGenerationTimingStats() {
+  try {
+    const raw = localStorage.getItem(STORAGE_GENERATION_TIMING);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function saveGenerationTimingStats(stats) {
+  try {
+    localStorage.setItem(STORAGE_GENERATION_TIMING, JSON.stringify(stats));
+  } catch {
+    // ストレージ制限時は無視（目安は初期値のまま）
+  }
+}
+
+// 現在の生成文脈での資料サイズ（おおよそのバイト数）
+function currentMaterialSizeBytes() {
+  const ctx = state.generationContext || {};
+  const includePdf = ctx.includePdf !== false;
+  const materialsText =
+    typeof ctx.materials === "string" ? ctx.materials : state.materials;
+  let bytes = (materialsText || "").length * 2;
+  if (includePdf && Array.isArray(state.pdfFiles)) {
+    for (const pdf of state.pdfFiles) {
+      bytes += (pdf.base64 || "").length;
+    }
+  }
+  return bytes;
+}
+
+// 資料が大きいほど少し長めに見積もる（最大で約1.45倍まで）
+function materialSizeFactor(bytes) {
+  const kb = Math.max(0, Number(bytes) || 0) / 1024;
+  if (kb <= 50) return 1;
+  return Math.min(1.45, 1 + Math.log10(kb / 50) * 0.18);
+}
+
+function estimateGenerationSec(count, kind) {
+  const questionCount = Math.max(1, Number(count) || 1);
+  const stats = loadGenerationTimingStats();
+  const kindStats = stats?.kinds?.[kind];
+  const overallStats = stats?.overall;
+  const perQuestionSec =
+    Number(kindStats?.perQuestionSec) > 0
+      ? Number(kindStats.perQuestionSec)
+      : Number(overallStats?.perQuestionSec) > 0
+        ? Number(overallStats.perQuestionSec)
+        : GENERATION_DEFAULT_PER_QUESTION_SEC;
+  const estimate =
+    (GENERATION_BASE_SEC + perQuestionSec * questionCount) *
+    materialSizeFactor(currentMaterialSizeBytes());
+  return Math.min(180, Math.max(5, estimate));
+}
+
+// 生成が完了したら実際の所要時間を記録し、次回の目安に反映する
+function recordGenerationTiming(count, durationSec, kind) {
+  const questionCount = Math.max(1, Number(count) || 1);
+  const duration = Number(durationSec);
+  if (!Number.isFinite(duration) || duration <= 0) return;
+  // 資料サイズ補正分を割り戻して、基準サイズでの1問あたり秒数にする
+  const normalizedSec = duration / materialSizeFactor(currentMaterialSizeBytes());
+  const samplePerQuestion = Math.min(
+    30,
+    Math.max(1, (normalizedSec - GENERATION_BASE_SEC) / questionCount)
+  );
+  const stats = loadGenerationTimingStats() || { overall: null, kinds: {} };
+  if (!stats.kinds || typeof stats.kinds !== "object") stats.kinds = {};
+  const updateEntry = (entry) => {
+    if (!entry || !(Number(entry.perQuestionSec) > 0)) {
+      return { perQuestionSec: samplePerQuestion, samples: 1 };
+    }
+    // 直近の実績を重めに反映する指数移動平均
+    const alpha = 0.4;
+    return {
+      perQuestionSec:
+        Number(entry.perQuestionSec) * (1 - alpha) + samplePerQuestion * alpha,
+      samples: (Number(entry.samples) || 0) + 1,
+    };
+  };
+  stats.overall = updateEntry(stats.overall);
+  if (kind) stats.kinds[kind] = updateEntry(stats.kinds[kind]);
+  saveGenerationTimingStats(stats);
+}
+
 // ---- 問題生成中のローディング表示 ----
-// 生成時間は正確に予測できないので、%は出さず経過時間と段階だけを示す。
-// バーはゆっくり進めて90%程度で頭打ちにし、完了までは100%にしない。
+// 経過時間ではなく「目安 あと約○秒」を表示する。目安を超えたら
+// マイナス表示にはせず「まもなく完了します…」等に切り替える。
+// バーは目安に対する進捗で進め、完了までは90〜95%で頭打ちにする。
 function createLoadingIndicator(containerEl, stageEl, elapsedEl, barEl, stages) {
   let timerId = null;
   let startedAt = 0;
+  let estimateSec = 15;
   let stageOverride = "";
+  let paused = false;
 
   const render = () => {
     const elapsedSec = Math.max(0, (Date.now() - startedAt) / 1000);
+    const remainingSec = estimateSec - elapsedSec;
     if (stageEl) {
       let stage = stageOverride;
       if (!stage) {
+        const ratio = estimateSec > 0 ? elapsedSec / estimateSec : 1;
         stage = stages[stages.length - 1].text;
         for (const item of stages) {
-          if (elapsedSec < item.untilSec) {
+          if (ratio < item.untilRatio) {
             stage = item.text;
             break;
           }
@@ -548,20 +651,47 @@ function createLoadingIndicator(containerEl, stageEl, elapsedEl, barEl, stages) 
       stageEl.textContent = stage;
     }
     if (elapsedEl) {
-      elapsedEl.textContent = `経過時間 ${Math.floor(elapsedSec)}秒`;
+      if (paused) {
+        elapsedEl.textContent = "";
+      } else if (remainingSec > 0) {
+        elapsedEl.textContent = `目安 あと約${Math.ceil(remainingSec)}秒`;
+      } else if (remainingSec > -10) {
+        elapsedEl.textContent = "まもなく完了します…";
+      } else {
+        elapsedEl.textContent =
+          "混み合っているようです。もう少しお待ちください";
+      }
     }
     if (barEl) {
-      // 最初は少し速く、その後はゆっくり。90%を超えない。
-      const ratio = 0.9 * (1 - Math.exp(-elapsedSec / 14));
-      barEl.style.width = `${Math.min(90, Math.max(2, ratio * 100))}%`;
+      let width;
+      if (elapsedSec <= estimateSec) {
+        const ratio = estimateSec > 0 ? elapsedSec / estimateSec : 1;
+        width = 5 + 85 * Math.pow(ratio, 0.9);
+      } else {
+        // 目安を超えたら90%から95%へゆっくり近づく（100%にはしない）
+        width = 90 + 5 * (1 - Math.exp(-(elapsedSec - estimateSec) / 20));
+      }
+      barEl.style.width = `${Math.min(95, Math.max(2, width))}%`;
     }
   };
 
   return {
-    start(fromTimestamp) {
+    // start() / start(開始時刻) / start({ startedAt, estimateSec })
+    start(options) {
       this.stop();
-      startedAt = fromTimestamp || Date.now();
+      if (typeof options === "number") {
+        startedAt = options;
+        estimateSec = 15;
+      } else if (options && typeof options === "object") {
+        startedAt = options.startedAt || Date.now();
+        estimateSec =
+          Number(options.estimateSec) > 0 ? Number(options.estimateSec) : 15;
+      } else {
+        startedAt = Date.now();
+        estimateSec = 15;
+      }
       stageOverride = "";
+      paused = false;
       if (containerEl) containerEl.classList.remove("hidden");
       render();
       timerId = setInterval(render, 250);
@@ -569,6 +699,30 @@ function createLoadingIndicator(containerEl, stageEl, elapsedEl, barEl, stages) 
     setStage(text) {
       stageOverride = text || "";
       render();
+    },
+    // リトライ・作り直しが入ったら目安を延長して不自然な表示を避ける
+    noteRetry(message) {
+      const text = String(message || "");
+      if (!/再試行|作り直し/.test(text)) return 0;
+      const waitMatch = text.match(/(\d+)秒待って/);
+      const waitSec = waitMatch ? Number(waitMatch[1]) : 0;
+      const addedSec = waitSec + 8;
+      estimateSec += addedSec;
+      render();
+      return addedSec;
+    },
+    extendEstimate(addSec) {
+      if (Number(addSec) > 0) estimateSec += Number(addSec);
+      render();
+    },
+    // エラー表示時はカウントダウンを止め、残り時間表示を消す
+    pauseForError() {
+      paused = true;
+      if (timerId !== null) {
+        clearInterval(timerId);
+        timerId = null;
+      }
+      if (elapsedEl) elapsedEl.textContent = "";
     },
     stop(hide = true) {
       if (timerId !== null) {
@@ -580,6 +734,9 @@ function createLoadingIndicator(containerEl, stageEl, elapsedEl, barEl, stages) 
     get running() {
       return timerId !== null;
     },
+    get estimateSec() {
+      return estimateSec;
+    },
   };
 }
 
@@ -589,9 +746,9 @@ const setupLoading = createLoadingIndicator(
   els.setupLoadingElapsed,
   els.setupLoadingBar,
   [
-    { untilSec: 3, text: "資料を読み込んでいます…" },
-    { untilSec: 15, text: "問題を作っています…" },
-    { untilSec: Infinity, text: "選択肢と解説を整えています…" },
+    { untilRatio: 0.2, text: "資料を読み込んでいます…" },
+    { untilRatio: 0.85, text: "問題を作っています…" },
+    { untilRatio: Infinity, text: "選択肢と解説を整えています…" },
   ]
 );
 
@@ -601,8 +758,8 @@ const waitingLoading = createLoadingIndicator(
   els.waitingElapsed,
   els.waitingBar,
   [
-    { untilSec: 15, text: "残りの問題を作っています…" },
-    { untilSec: Infinity, text: "残りの問題の選択肢と解説を整えています…" },
+    { untilRatio: 0.85, text: "残りの問題を作っています…" },
+    { untilRatio: Infinity, text: "残りの問題の選択肢と解説を整えています…" },
   ]
 );
 
@@ -1197,7 +1354,8 @@ function formatInstruction(format, count) {
 
 // 指定した問数だけ生成する。existingQuestions がある場合は、
 // そのテーマ・問題文と重複・類似しないよう指示に入れる（残りの裏生成用）。
-async function generateQuestionsBatch(count, existingQuestions, onStatus) {
+async function generateQuestionsBatch(count, existingQuestions, onStatus, timingKind = "first") {
+  const generationStartedAt = Date.now();
   const ctx = state.generationContext || {};
   const format = ctx.format || state.format;
   const difficulty = ctx.difficulty || state.difficulty;
@@ -1264,6 +1422,11 @@ ${materialsText || getPdfSummaryLabel()}
     }
     throw err;
   });
+  recordGenerationTiming(
+    count,
+    (Date.now() - generationStartedAt) / 1000,
+    timingKind
+  );
   return questions.slice(0, count);
 }
 
@@ -1385,11 +1548,12 @@ async function startSession() {
     targetTotal > firstCount
       ? `まず最初の${firstCount}問を作成中...（残りは解いている間に作ります）`
       : `全${targetTotal}問を作成中...`;
-  setupLoading.start();
+  setupLoading.start({ estimateSec: estimateGenerationSec(firstCount, "first") });
 
   try {
     const questions = await generateQuestionsBatch(firstCount, [], (message) => {
       if (els.setupStatus) els.setupStatus.textContent = message;
+      setupLoading.noteRetry(message);
     });
     if (sessionId !== state.sessionId) return; // 途中で戻された場合は捨てる
     beginQuiz(questions, targetTotal, sessionId);
@@ -1434,6 +1598,10 @@ function startBackgroundGeneration(sessionId) {
   state.backgroundStatus = "pending";
   state.backgroundError = null;
   state.backgroundStartedAt = Date.now();
+  state.backgroundEstimateSec = estimateGenerationSec(
+    Math.max(1, state.totalQuestions - state.questions.length),
+    "background"
+  );
   const promise = (async () => {
     try {
       let guard = 0;
@@ -1443,14 +1611,25 @@ function startBackgroundGeneration(sessionId) {
           throw new Error("残りの問題を十分に作れませんでした。");
         }
         const remaining = state.totalQuestions - state.questions.length;
+        if (guard > 1) {
+          // 不足分の追加生成に入ったら目安を延長する
+          const extraSec = estimateGenerationSec(remaining, "background");
+          state.backgroundEstimateSec += extraSec;
+          if (state.waitingForRest) waitingLoading.extendEstimate(extraSec);
+        }
         const batch = await generateQuestionsBatch(
           remaining,
           [...state.questions],
           (message) => {
-            if (sessionId === state.sessionId && state.waitingForRest) {
-              waitingLoading.setStage(message);
+            if (sessionId === state.sessionId) {
+              // 待機表示前でも目安がずれないよう、裏生成側の目安にも反映する
+              state.backgroundEstimateSec += waitingLoading.noteRetry(message);
+              if (state.waitingForRest) {
+                waitingLoading.setStage(message);
+              }
             }
-          }
+          },
+          "background"
         );
         if (sessionId !== state.sessionId) return;
         if (!batch.length) {
@@ -1489,16 +1668,28 @@ function showWaitingPhase() {
     els.waitingNote.textContent =
       "でき次第、自動で次の問題へ進みます。ここまでの結果はそのまま残ります。";
   }
-  waitingLoading.start(); // 経過時間は待機開始から数える
+  if (state.backgroundStatus === "idle") {
+    startBackgroundGeneration(state.sessionId);
+  }
+  // 裏生成の開始時刻から数え、目安の残り時間を表示する
+  waitingLoading.start({
+    startedAt: state.backgroundStartedAt || Date.now(),
+    estimateSec:
+      state.backgroundEstimateSec > 0
+        ? state.backgroundEstimateSec
+        : estimateGenerationSec(
+            Math.max(1, state.totalQuestions - state.questions.length),
+            "background"
+          ),
+  });
 
   if (state.backgroundStatus === "error" && state.backgroundError) {
     showWaitingError(state.backgroundError);
-  } else if (state.backgroundStatus === "idle") {
-    startBackgroundGeneration(state.sessionId);
   }
 }
 
 function showWaitingError(err) {
+  waitingLoading.pauseForError();
   waitingLoading.setStage("残りの問題を作れませんでした。");
   if (els.waitingNote) {
     els.waitingNote.textContent = `${err.message} ここまでの結果はそのまま残ります。もう一度試してください。`;
@@ -1523,7 +1714,10 @@ function retryRestGeneration() {
       "でき次第、自動で次の問題へ進みます。ここまでの結果はそのまま残ります。";
   }
   startBackgroundGeneration(state.sessionId);
-  waitingLoading.start();
+  waitingLoading.start({
+    startedAt: state.backgroundStartedAt || Date.now(),
+    estimateSec: state.backgroundEstimateSec,
+  });
 }
 
 function freezeTimer() {
@@ -1966,11 +2160,19 @@ async function startWeaknessSimilar() {
         ? `苦手単元の似た問題をまず${firstCount}問作成中...（残りは解いている間に作ります）`
         : `苦手単元の似た問題を${targetTotal}問作成中...`;
   }
-  setupLoading.start();
+  setupLoading.start({
+    estimateSec: estimateGenerationSec(firstCount, "similar"),
+  });
   try {
-    const questions = await generateQuestionsBatch(firstCount, [], (message) => {
-      if (els.setupStatus) els.setupStatus.textContent = message;
-    });
+    const questions = await generateQuestionsBatch(
+      firstCount,
+      [],
+      (message) => {
+        if (els.setupStatus) els.setupStatus.textContent = message;
+        setupLoading.noteRetry(message);
+      },
+      "similar"
+    );
     if (sessionId !== state.sessionId) return;
     beginQuiz(questions, targetTotal, sessionId);
     if (els.setupStatus) els.setupStatus.textContent = "";
